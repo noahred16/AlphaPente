@@ -162,7 +162,7 @@ uint64_t PNS::peekChildKey(const PenteGame &n, PenteGame::Move mv) const {
     return key;
 }
 
-std::pair<uint32_t, uint32_t> PNS::mid(const PenteGame &n, uint32_t thPhi, uint32_t thDelta) {
+std::pair<uint32_t, uint32_t> PNS::mid(PenteGame &n, uint32_t thPhi, uint32_t thDelta) {
     uint64_t start = nodesVisited_;
     ++nodesVisited_;
 
@@ -240,9 +240,9 @@ std::pair<uint32_t, uint32_t> PNS::mid(const PenteGame &n, uint32_t thPhi, uint3
 
         assert(child[best].phi < cThPhi && child[best].delta < cThDelta);
 
-        PenteGame childGame = n.clone();
-        childGame.makeMove(moves[best].x, moves[best].y);
-        auto [cPhi, cDelta] = mid(childGame, cThPhi, cThDelta);
+        PenteGame::Undo undo = n.makeMoveWithUndo(moves[best].x, moves[best].y);
+        auto [cPhi, cDelta] = mid(n, cThPhi, cThDelta);
+        n.unmakeMove(undo);
         child[best].phi = cPhi;
         child[best].delta = cDelta;
     }
@@ -259,8 +259,12 @@ PNS::Result PNS::solve(const PenteGame &root) {
                         std::chrono::duration<double>(config_.timeBudgetSeconds));
     }
 
+    // One clone for the whole search - mid() mutates this in place via
+    // makeMoveWithUndo()/unmakeMove() instead of cloning per node.
+    PenteGame work = root.clone();
+
     auto wallStart = std::chrono::steady_clock::now();
-    auto [phi, delta] = mid(root, INF, INF);
+    auto [phi, delta] = mid(work, INF, INF);
     auto wallEnd = std::chrono::steady_clock::now();
 
     Result result;

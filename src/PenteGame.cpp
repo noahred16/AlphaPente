@@ -53,7 +53,7 @@ bool PenteGame::makeMove(const char *move) {
     return makeMove(x, y);
 }
 
-bool PenteGame::makeMove(int x, int y) {
+bool PenteGame::makeMove(int x, int y, Undo *outUndo) {
     PROFILE_SCOPE("PenteGame::makeMove");
 
     const auto &zob = Zobrist::instance();
@@ -67,18 +67,18 @@ bool PenteGame::makeMove(int x, int y) {
         whiteStones.setBit(x, y);
     }
     hash_ ^= zob.stoneKeys[pIdx][cell];
-    clearLegalMove(x, y);
+    clearLegalMove(x, y, outUndo);
 
     // Check and perform captures
     if (config_.capturesEnabled) {
         if (currentPlayer == BLACK) {
             int oldCap = blackCaptures;
-            blackCaptures += checkAndCapture(x, y);
+            blackCaptures += checkAndCapture(x, y, outUndo);
             hash_ ^= zob.captureKeys[0][oldCap];
             hash_ ^= zob.captureKeys[0][blackCaptures];
         } else {
             int oldCap = whiteCaptures;
-            whiteCaptures += checkAndCapture(x, y);
+            whiteCaptures += checkAndCapture(x, y, outUndo);
             hash_ ^= zob.captureKeys[1][oldCap];
             hash_ ^= zob.captureKeys[1][whiteCaptures];
         }
@@ -91,7 +91,7 @@ bool PenteGame::makeMove(int x, int y) {
     return true;
 }
 
-int PenteGame::checkAndCapture(int x, int y) {
+int PenteGame::checkAndCapture(int x, int y, Undo *outUndo) {
     int totalCapturedStones = 0;
 
     BitBoard &myStones = (currentPlayer == BLACK) ? blackStones : whiteStones;
@@ -186,13 +186,18 @@ int PenteGame::checkAndCapture(int x, int y) {
     }
 
     if (totalCapturedStones > 0) {
-        patchPromisingMovesAfterCaptures(capturedBits);
+        if (outUndo) {
+            capturedBits.forEachSetBit([&](int cell) {
+                outUndo->capturedCells.emplace_back(cell % BOARD_SIZE, cell / BOARD_SIZE);
+            });
+        }
+        patchPromisingMovesAfterCaptures(capturedBits, outUndo);
     }
 
     return totalCapturedStones;
 }
 
-void PenteGame::patchPromisingMovesAfterCaptures(const BitBoard &capturedBits) {
+void PenteGame::patchPromisingMovesAfterCaptures(const BitBoard &capturedBits, Undo *outUndo) {
     PROFILE_SCOPE("PenteGame::patchPromisingMovesAfterCaptures");
     // Build the set of cells to re-evaluate: captured positions + their dilation neighborhoods
     BitBoard toCheck;
@@ -230,13 +235,17 @@ void PenteGame::patchPromisingMovesAfterCaptures(const BitBoard &capturedBits) {
         if (hasNeighbor && !inPromising) {
             promisingMovesVector.emplace_back(x, y);
             promisingMoveIndex[pos] = promisingMovesVector.size() - 1;
+            if (outUndo) outUndo->vectorOps.push_back({true, Move(x, y)});
         } else if (!hasNeighbor && inPromising) {
             size_t idx = promisingMoveIndex[pos];
             size_t lastIdx = promisingMovesVector.size() - 1;
             if (idx != lastIdx) {
                 Move last = promisingMovesVector.back();
+                if (outUndo) outUndo->vectorOps.push_back({false, Move(x, y), idx, true, last});
                 promisingMovesVector[idx] = last;
                 promisingMoveIndex[encodePos(last.x, last.y)] = idx;
+            } else {
+                if (outUndo) outUndo->vectorOps.push_back({false, Move(x, y), idx, false, Move()});
             }
             promisingMovesVector.pop_back();
             promisingMoveIndex[pos] = INVALID_INDEX;
@@ -438,6 +447,64 @@ void PenteGame::syncFrom(const PenteGame &other) {
     lastMove = other.lastMove;
     hash_ = other.hash_;
     // Note: rng_ intentionally NOT copied - each game instance advances its own rng
+}
+
+PenteGame::Undo PenteGame::makeMoveWithUndo(int x, int y) {
+    Undo undo;
+    undo.x = x;
+    undo.y = y;
+    undo.mover = currentPlayer;
+    undo.oldHash = hash_;
+    undo.oldBlackCaptures = blackCaptures;
+    undo.oldWhiteCaptures = whiteCaptures;
+    undo.oldMoveCount = moveCount;
+    undo.oldLastMove = lastMove;
+
+    makeMove(x, y, &undo);
+
+    return undo;
+}
+
+void PenteGame::unmakeMove(const Undo &undo) {
+    // Reverse the promising-move log in exact reverse order: an ADD is always
+    // undone by popping the tail (guaranteed current, since nothing after it
+    // touched the vector), and a REMOVE is undone by restoring the removed
+    // move to its slot - and, if its removal swapped another move into that
+    // slot, putting that move back at the tail position it came from.
+    for (auto it = undo.vectorOps.rbegin(); it != undo.vectorOps.rend(); ++it) {
+        const Undo::VectorOp &op = *it;
+        if (op.isAdd) {
+            promisingMovesVector.pop_back();
+            promisingMoveIndex[encodePos(op.move.x, op.move.y)] = INVALID_INDEX;
+        } else if (op.wasSwapped) {
+            promisingMovesVector.push_back(op.swappedMove);
+            size_t lastIdx = promisingMovesVector.size() - 1;
+            promisingMoveIndex[encodePos(op.swappedMove.x, op.swappedMove.y)] = lastIdx;
+            promisingMovesVector[op.idx] = op.move;
+            promisingMoveIndex[encodePos(op.move.x, op.move.y)] = op.idx;
+        } else {
+            promisingMovesVector.push_back(op.move);
+            promisingMoveIndex[encodePos(op.move.x, op.move.y)] = promisingMovesVector.size() - 1;
+        }
+    }
+
+    // Restore captured stones to the opponent's board.
+    Player opponent = (undo.mover == BLACK) ? WHITE : BLACK;
+    BitBoard &oppStones = (opponent == BLACK) ? blackStones : whiteStones;
+    for (const Move &m : undo.capturedCells) {
+        oppStones.setBitUnchecked(m.x, m.y);
+    }
+
+    // Remove the placed stone.
+    BitBoard &myStones = (undo.mover == BLACK) ? blackStones : whiteStones;
+    myStones.clearBitUnchecked(undo.x, undo.y);
+
+    currentPlayer = undo.mover;
+    moveCount = undo.oldMoveCount;
+    lastMove = undo.oldLastMove;
+    hash_ = undo.oldHash;
+    blackCaptures = undo.oldBlackCaptures;
+    whiteCaptures = undo.oldWhiteCaptures;
 }
 
 uint64_t PenteGame::computeHash() const {

@@ -75,7 +75,9 @@ class PNS {
 
     bool budgetExceeded() const;
 
-    std::pair<uint32_t, uint32_t> mid(const PenteGame &n, uint32_t thPhi, uint32_t thDelta);
+    // n is mutated in place (make before recursing, unmake after) rather than
+    // cloned per node - see PenteGame::makeMoveWithUndo()/unmakeMove().
+    std::pair<uint32_t, uint32_t> mid(PenteGame &n, uint32_t thPhi, uint32_t thDelta);
 
     // Hash of the position after playing mv in n, computed read-only (no
     // clone/makeMove) by replicating PenteGame's capture detection against its
