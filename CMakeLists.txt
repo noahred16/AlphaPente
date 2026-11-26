@@ -118,6 +118,7 @@ set(PENTE_CORE_SOURCES
     src/GameUtils.cpp
     src/Evaluator.cpp
     src/Zobrist.cpp
+    src/PNS.cpp
     src/RenjuRules.cpp
     src/RenjuForbiddenPointFinder.cpp
 )
@@ -185,6 +186,7 @@ add_pente_executable(keryopente apps/KeryoPente.cpp)
 add_pente_executable(benchmark  apps/Benchmark.cpp)
 add_pente_executable(inspect    apps/Inspect.cpp)
 add_pente_executable(replay     apps/Replay.cpp)
+add_pente_executable(solve      apps/Solve.cpp)
 
 # ─── Unit tests ───────────────────────────────────────────────────────────────
 
@@ -199,6 +201,7 @@ add_executable(unit_tests
     tests/RenjuForbiddenPointFinderTests.cpp
     tests/SelfPlayPolicyTests.cpp
     tests/NNModelTests.cpp
+    tests/PNSTests.cpp
 )
 target_link_libraries(unit_tests PRIVATE pente_core)
 target_include_directories(unit_tests PRIVATE apps)  # TrainCommon.hpp for AugmentTests
