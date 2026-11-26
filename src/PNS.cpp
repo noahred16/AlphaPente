@@ -192,16 +192,31 @@ std::pair<uint32_t, uint32_t> PNS::mid(const PenteGame &n, uint32_t thPhi, uint3
     // them once up front rather than on every pass of the loop below. Computed
     // via peekChildKey (no clone) - only the move actually recursed into below
     // needs a real PenteGame clone.
-    std::array<uint64_t, kMaxMoves> childKeys;
+    //
+    // Also order candidates by PenteGame::evaluateMove()'s tactical heuristic
+    // (captures, threats, blocks) before quiet moves. df-pn's proof is correct
+    // regardless of move order, but reaching a forcing line sooner means
+    // proving/disproving sooner - otherwise ties at the default (1, 1) break on
+    // arbitrary promising-move order.
+    struct Candidate {
+        PenteGame::Move move;
+        uint64_t key;
+        float score;
+    };
+    std::array<Candidate, kMaxMoves> candidates;
     for (size_t i = 0; i < numMoves; ++i) {
-        childKeys[i] = peekChildKey(n, moves[i]);
+        candidates[i].move = moves[i];
+        candidates[i].key = peekChildKey(n, moves[i]);
+        candidates[i].score = n.evaluateMove(moves[i]);
     }
+    std::sort(candidates.begin(), candidates.begin() + numMoves,
+              [](const Candidate &a, const Candidate &b) { return a.score > b.score; });
 
     std::array<ChildVal, kMaxMoves> child{}; // unknown children start at (1, 1)
 
     while (true) {
         for (size_t i = 0; i < numMoves; ++i) {
-            if (const Node *stored = lookup(childKeys[i])) {
+            if (const Node *stored = lookup(candidates[i].key)) {
                 child[i].phi = stored->phi;
                 child[i].delta = stored->delta;
             }
@@ -241,7 +256,7 @@ std::pair<uint32_t, uint32_t> PNS::mid(const PenteGame &n, uint32_t thPhi, uint3
         assert(child[best].phi < cThPhi && child[best].delta < cThDelta);
 
         PenteGame childGame = n.clone();
-        childGame.makeMove(moves[best].x, moves[best].y);
+        childGame.makeMove(candidates[best].move.x, candidates[best].move.y);
         auto [cPhi, cDelta] = mid(childGame, cThPhi, cThDelta);
         child[best].phi = cPhi;
         child[best].delta = cDelta;
