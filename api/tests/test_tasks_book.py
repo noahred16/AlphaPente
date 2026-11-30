@@ -28,9 +28,10 @@ def test_evaluate_position_runs_engine_and_persists_result(db):
     assert isinstance(result["bestMove"], str)
 
     from api.kv_store import get_entry
-    from api.zobrist import compute_hash
+    from api.zobrist import canonicalize
 
-    entry = get_entry(compute_hash(["K10", "L9"]), db=db)
+    _, hash_hex, _ = canonicalize(["K10", "L9"])
+    entry = get_entry(hash_hex, db=db)
     assert entry["jobStatus"] == "IDLE"
     assert entry["result"] == result
     assert entry["targetVisits"] == 100  # the requested iteration count, not just what got persisted as `result`
@@ -73,7 +74,7 @@ def test_evaluate_position_marks_queued_immediately_even_while_waiting_its_turn(
 
     from api.kv_store import get_entry
     from api.tasks import book as book_tasks
-    from api.zobrist import compute_hash
+    from api.zobrist import canonicalize
 
     book_tasks._search_semaphore.acquire()  # simulate another search already in progress
     thread = threading.Thread(
@@ -84,7 +85,8 @@ def test_evaluate_position_marks_queued_immediately_even_while_waiting_its_turn(
         thread.join(timeout=1)  # never finishes on its own - it's blocked on the semaphore held above
         assert thread.is_alive(), "should still be waiting its turn"
 
-        entry = get_entry(compute_hash(["K10", "L9"]), db=db)
+        _, hash_hex, _ = canonicalize(["K10", "L9"])
+        entry = get_entry(hash_hex, db=db)
         assert entry["jobStatus"] == "QUEUED"
     finally:
         book_tasks._search_semaphore.release()
@@ -198,21 +200,23 @@ def test_evaluate_position_serializes_concurrent_searches(db, monkeypatch):
 
 def test_depth_search_expands_the_books_own_best_unexpanded_child(db):
     from api.kv_store import get_entry
-    from api.zobrist import compute_hash
+    from api.zobrist import canonicalize
 
     evaluate_position(["K10"], target_visits=100, db=db)
-    root_entry = get_entry(compute_hash(["K10"]), db=db)
+    _, root_hash, _ = canonicalize(["K10"])
+    root_entry = get_entry(root_hash, db=db)
     best_move = root_entry["bookBestMove"]
     assert best_move is not None  # sanity: the search found at least one candidate
 
     result = depth_search(["K10"], target_visits=100, db=db)
 
     assert result["simulations"] == 100
-    leaf_entry = get_entry(compute_hash(["K10", best_move]), db=db)
+    _, leaf_hash, _ = canonicalize(["K10", best_move])
+    leaf_entry = get_entry(leaf_hash, db=db)
     assert leaf_entry["result"] == result
     # The starting position named in the request is never itself touched by
     # this job - only the leaf it found gets a real search.
-    assert get_entry(compute_hash(["K10"]), db=db)["jobStatus"] == "IDLE"
+    assert get_entry(root_hash, db=db)["jobStatus"] == "IDLE"
 
 
 def test_depth_search_does_not_redundantly_resolve_the_same_leaf_twice(db, monkeypatch):
@@ -308,9 +312,10 @@ def test_set_allowed_moves_persists_and_reports_status(db):
     assert {"move": disallowed_move, "isAllowed": False} in response["updatedMoves"]
 
     from api.kv_store import get_entry
-    from api.zobrist import compute_hash
+    from api.zobrist import canonicalize
 
-    entry = get_entry(compute_hash(moves), db=db)
+    _, hash_hex, _ = canonicalize(moves)
+    entry = get_entry(hash_hex, db=db)
     assert entry["allowedMoves"] == [allowed_move]
     assert entry["result"] == result  # untouched by the allowed-moves update
 
@@ -336,11 +341,11 @@ def test_set_allowed_moves_deletes_a_removed_moves_sole_owned_subtree(db):
     reachable through this position deletes its data outright, not just
     hides it - see kv_store.delete_position_if_orphaned."""
     from api.kv_store import get_entry
-    from api.zobrist import compute_hash
+    from api.zobrist import canonicalize
 
     moves = ["K10"]
     set_allowed_moves(moves, ["L9"], db=db)
-    l9_hash = compute_hash(moves + ["L9"])
+    _, l9_hash, _ = canonicalize(moves + ["L9"])
     assert get_entry(l9_hash, db=db) is not None  # sanity: it really exists first
 
     set_allowed_moves(moves, [], db=db)  # trash L9
@@ -354,10 +359,10 @@ def test_set_allowed_moves_only_detaches_a_removed_move_with_another_parent(db):
     removing a move from one parent's allowed set must not destroy data
     another position still legitimately relies on - just detach it."""
     from api.kv_store import add_parent_edge, get_entry
-    from api.zobrist import compute_hash
+    from api.zobrist import canonicalize
 
     set_allowed_moves(["K10"], ["L9"], db=db)
-    l9_hash = compute_hash(["K10", "L9"])
+    _, l9_hash, _ = canonicalize(["K10", "L9"])
     add_parent_edge(["K10", "L9"], parent_hash="some-other-parent", db=db)  # a second real parent
 
     set_allowed_moves(["K10"], [], db=db)  # trash L9 from K10's list only

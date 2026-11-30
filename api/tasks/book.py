@@ -19,7 +19,7 @@ from api.kv_store import (
     unregister_queued_job,
 )
 from api.schemas.book import JobStatus, SearchLevel
-from api.zobrist import compute_hash
+from api.zobrist import canonicalize
 
 # Hardcoded per-level iteration counts - the only search-depth control
 # exposed to the UI (see EvaluateRequest.level). VERY_FAST/FAST/MEDIUM target
@@ -131,7 +131,8 @@ def _search_and_save(moves: list[str], iterations: int, db: Rdict) -> dict:
     # finished, or kept from a previous search's allowedMoves) - this
     # only ever adds, it never drops a move someone already removed via a
     # later, smaller PUT.
-    existing_allowed = (get_entry(compute_hash(moves), db=db) or {}).get("allowedMoves") or []
+    _, hash_hex_before_save, _ = canonicalize(moves)
+    existing_allowed = (get_entry(hash_hex_before_save, db=db) or {}).get("allowedMoves") or []
     engine_moves = [m["move"] for m in result["topMoves"]]
     merged_allowed = list(dict.fromkeys([*existing_allowed, *engine_moves]))
 
@@ -251,7 +252,7 @@ def set_allowed_moves(moves: list[str], allowed_moves: list[str], db: Rdict | No
     still legitimately has it in its own allowedMoves.
     """
     db = db if db is not None else get_book_db()
-    hash_hex = compute_hash(moves)
+    _, hash_hex, _ = canonicalize(moves)
     previously_allowed = (get_entry(hash_hex, db=db) or {}).get("allowedMoves") or []
 
     hash_hex = save_entry(moves, allowed_moves=allowed_moves, db=db)
@@ -261,7 +262,8 @@ def set_allowed_moves(moves: list[str], allowed_moves: list[str], db: Rdict | No
             add_parent_edge(moves + [added_move], parent_hash=hash_hex, db=db)
     for removed_move in previously_allowed:
         if removed_move not in allowed_moves:
-            delete_position_if_orphaned(compute_hash(moves + [removed_move]), parent_hash=hash_hex, db=db)
+            _, child_hash, _ = canonicalize(moves + [removed_move])
+            delete_position_if_orphaned(child_hash, parent_hash=hash_hex, db=db)
 
     propagate_book_status(hash_hex, db=db)
     entry = get_entry(hash_hex, db=db)

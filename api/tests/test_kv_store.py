@@ -15,13 +15,29 @@ def db(tmp_path):
     rdict.close()
 
 
+def _descend(start_moves, *child_moves):
+    """The real, canonical-at-every-step move list reached by starting at
+    start_moves and appending child_moves one at a time, re-canonicalizing
+    before each append - see api/kv_store.py's module docstring on why a
+    canonical prefix plus one more real move isn't itself canonical."""
+    moves = start_moves
+    for move in child_moves:
+        canonical_moves, _, _ = kv_store.canonicalize(moves)
+        moves = canonical_moves + [move]
+    canonical_moves, _, _ = kv_store.canonicalize(moves)
+    return canonical_moves
+
+
 def test_save_and_get_entry_roundtrip(db):
     moves = ["K10", "L9"]
+    canonical_moves, _, _ = kv_store.canonicalize(moves)
 
     hash_hex = kv_store.save_entry(moves, job_status="QUEUED", db=db)
     entry = kv_store.get_entry(hash_hex, db=db)
 
-    assert entry["moves"] == moves
+    # The stored "moves" is the position's own canonical form, not
+    # necessarily the as-played list passed in - see save_entry's docstring.
+    assert entry["moves"] == canonical_moves
     assert entry["jobStatus"] == "QUEUED"
     assert entry["result"] is None
     assert entry["date_started"]  # set on first write
@@ -55,7 +71,8 @@ def test_save_entry_preserves_result_when_not_given(db):
     kv_store.save_entry(moves, job_status="IDLE", result=result, db=db)
 
     kv_store.save_entry(moves, job_status="IN_PROGRESS", db=db)
-    entry = kv_store.get_entry(kv_store.compute_hash(moves), db=db)
+    _, hash_hex, _ = kv_store.canonicalize(moves)
+    entry = kv_store.get_entry(hash_hex, db=db)
 
     assert entry["jobStatus"] == "IN_PROGRESS"
     assert entry["result"] == result
@@ -155,19 +172,15 @@ def test_add_parent_edge_is_safe_under_concurrent_writers(db):
 def test_delete_position_if_orphaned_deletes_a_sole_owned_subtree(db):
     """K10->L9->M11: L9's only parent is K10, M11's only parent is L9 - so
     deleting through K10 should cascade all the way down and remove both
-    physical entries, plus their canonical-group membership."""
+    entries."""
     kv_store.add_parent_edge(["K10", "L9"], parent_hash="k10-hash", db=db)
     l9_hash = kv_store.save_entry(["K10", "L9"], allowed_moves=["M11"], db=db)
-    m11_hash = kv_store.add_parent_edge(["K10", "L9", "M11"], parent_hash=l9_hash, db=db)
-    l9_canonical = kv_store.get_entry(l9_hash, db=db)["canonicalHash"]
-    m11_canonical = kv_store.get_entry(m11_hash, db=db)["canonicalHash"]
+    m11_hash = kv_store.add_parent_edge(_descend(["K10"], "L9", "M11"), parent_hash=l9_hash, db=db)
 
     kv_store.delete_position_if_orphaned(l9_hash, parent_hash="k10-hash", db=db)
 
     assert kv_store.get_entry(l9_hash, db=db) is None
     assert kv_store.get_entry(m11_hash, db=db) is None
-    assert l9_hash not in kv_store.get_canonical_members(l9_canonical, db=db)
-    assert m11_hash not in kv_store.get_canonical_members(m11_canonical, db=db)
 
 
 def test_delete_position_if_orphaned_only_detaches_a_position_with_other_parents(db):
