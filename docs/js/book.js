@@ -709,7 +709,8 @@ function renderBoard() {
   // choice, leaving its other, equally-real cells looking like unexplored
   // empty squares. Same rank number, same styling, same tooltip on every
   // cell in the orbit - see onCellClick for the matching click-side half of
-  // this (any of those cells resolves back to the one stored move).
+  // this (any of those cells plays as itself - see isKnownMove - rather
+  // than being redirected to whichever twin book_db happens to store).
   if (bookEntry) {
     const toMoveColor = displayColor(game.getCurrentPlayer()).toLowerCase();
     const moves = allowedTopMoves();
@@ -1009,35 +1010,34 @@ function playMove(move) {
   loadBookEntry();
 }
 
-// Whichever already-allowed move `move` resolves to, if any - either `move`
-// itself, or (see renderBoard's ghost loop) a board-symmetric twin of an
-// allowed move under the CURRENT position's own stabilizer. Clicking K7
-// when N10 is the one actually stored should play N10, not try to add a
-// second, redundant entry for what's really the same choice - there's
-// nothing to add there in the first place, since book_db only ever stores
-// one representative per symmetry class (api/kv_store.py's
-// dedupe_symmetric_moves).
-function resolveToKnownMove(move) {
+// Whether `move` is already known - either literally in allowedMoves, or
+// (see renderBoard's ghost loop) a board-symmetric twin of one under the
+// CURRENT position's own stabilizer. Only answers "is this a known choice",
+// not which literal label it's a twin of: book_db's lookup canonicalizes
+// whatever real move it's handed, regardless of which member of a
+// symmetry class that is (api/kv_store.py's module docstring) - there's no
+// reason to play a DIFFERENT cell than the one actually clicked just
+// because it happens to share a symmetry class with something already
+// known. See onCellClick, which uses this only to decide play-vs-add.
+function isKnownMove(move) {
   const stab = stabilizerOfBoard(currentStones());
-  return allowedMoveList().find(known => orbitOfMove(known, stab).includes(move)) || null;
+  return allowedMoveList().some(known => orbitOfMove(known, stab).includes(move));
 }
 
-// Clicking an empty cell that resolves (directly or via symmetry - see
-// resolveToKnownMove) to a move already in allowedMoves ("the list" - see
-// allowedTopMoves()) plays it (see playMove). Clicking any other empty
-// cell - a fresh move the book has never seen, or one that was removed
-// (and so has no ghost at all - see renderBoard) - doesn't move the game
-// along; it adds that move to the position's allowed-move list instead
-// (PUT /pente/book/allowed-moves), which is the only way a genuinely new
-// move reaches the table.
+// Clicking an empty cell that's already known (directly or via symmetry -
+// see isKnownMove) plays it, literally - see playMove. Clicking any other
+// empty cell - a fresh move the book has never seen, or one that was
+// removed (and so has no ghost at all - see renderBoard) - doesn't move
+// the game along; it adds that move to the position's allowed-move list
+// instead (PUT /pente/book/allowed-moves), which is the only way a
+// genuinely new move reaches the table.
 function onCellClick(x, y) {
   if (game.isGameOver()) return;
   if (game.getStoneAt(x, y) !== 0) return;
 
   const move = moveStr(x, y);
-  const known = resolveToKnownMove(move);
-  if (known) {
-    playMove(known);
+  if (isKnownMove(move)) {
+    playMove(move); // the cell actually clicked, not whichever twin book_db happens to store
   } else {
     addAllowedMove(move);
   }
