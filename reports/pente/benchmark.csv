@@ -844,3 +844,5 @@ timestamp,checkpoint,evaluator,suite,passed,total,score_pct
 2026-07-17T16:32:06,checkpoints/pente/model_iter0039.pt,nn@400-vs-best_model.pt@400,arena,12,30,40.0
 2026-07-17T16:48:15,checkpoints/pente/model_iter0040.pt,nn,open-three-suite,243,250,97.2
 2026-07-17T16:49:27,checkpoints/pente/model_iter0040.pt,nn@800,open-three-suite,197,250,78.8
+2026-11-27T15:24:49,../training/models/runs/pente_v1_medium/best_model.pt,nn,open-three-suite,250,250,100.0
+2026-11-27T15:34:34,../training/models/runs/pente_v1_medium/best_model.pt,nn@1600-vs-best_model@400,arena,14,20,70.0

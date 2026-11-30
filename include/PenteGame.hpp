@@ -46,6 +46,38 @@ class PenteGame {
         Move(int x_, int y_) : x(static_cast<uint8_t>(x_)), y(static_cast<uint8_t>(y_)) {}
     };
 
+    // Records exactly what makeMove(x, y, &undo) changed, so unmakeMove() can
+    // reverse it without a clone. Used by search algorithms (e.g. PNS) that do
+    // many sequential make/unmake cycles on one object instead of cloning per
+    // move; normal callers never pass a non-null Undo* and pay nothing for it.
+    //
+    // vectorOps is the exact, ordered log of every promisingMovesVector/
+    // promisingMoveIndex mutation makeMove's clearLegalMove() and
+    // patchPromisingMovesAfterCaptures() performed, in the order they
+    // happened. Replaying it in reverse exactly undoes each one: an ADD is
+    // always undone by popping the (guaranteed-current) tail, and a REMOVE is
+    // undone by restoring the removed move to its slot and, if the removal's
+    // swap moved another move into that slot, putting that move back at the
+    // tail position it came from.
+    struct Undo {
+        struct VectorOp {
+            bool isAdd;
+            Move move;           // the move added, or the move that was removed
+            size_t idx = 0;       // REMOVE only: the slot it was removed from
+            bool wasSwapped = false; // REMOVE only: did the removal swap another move into idx?
+            Move swappedMove;    // REMOVE only, when wasSwapped: the move that got swapped in
+        };
+        std::vector<VectorOp> vectorOps;
+        std::vector<Move> capturedCells; // positions captured, to restore to the opponent's board
+
+        int x = 0, y = 0;
+        Player mover = NONE;
+        uint64_t oldHash = 0;
+        int oldBlackCaptures = 0, oldWhiteCaptures = 0;
+        int oldMoveCount = 0;
+        Move oldLastMove;
+    };
+
   private:
     Config config_;
     BitBoard blackStones;
@@ -73,7 +105,7 @@ class PenteGame {
 
     // Helper functions
     bool checkFiveInRow(int x, int y) const;
-    int checkAndCapture(int x, int y);
+    int checkAndCapture(int x, int y, Undo *outUndo = nullptr);
     int countConsecutive(const BitBoard &stones, int x, int y, int dx, int dy) const;
 
     // Renju forbidden-move rules (Black only). Builds a fresh finder from the current board each
@@ -105,7 +137,7 @@ class PenteGame {
     }
 
     // Remove a legal move - O(1). Called when a stone is placed.
-    void clearLegalMove(int x, int y) {
+    void clearLegalMove(int x, int y, Undo *outUndo = nullptr) {
         size_t pos = encodePos(x, y);
         size_t promisingIdx = promisingMoveIndex[pos];
 
@@ -114,8 +146,11 @@ class PenteGame {
             size_t lastPromisingIdx = promisingMovesVector.size() - 1;
             if (promisingIdx != lastPromisingIdx) {
                 Move lastMove = promisingMovesVector.back();
+                if (outUndo) outUndo->vectorOps.push_back({false, Move(x, y), promisingIdx, true, lastMove});
                 promisingMovesVector[promisingIdx] = lastMove;
                 promisingMoveIndex[encodePos(lastMove.x, lastMove.y)] = promisingIdx;
+            } else {
+                if (outUndo) outUndo->vectorOps.push_back({false, Move(x, y), promisingIdx, false, Move()});
             }
             promisingMovesVector.pop_back();
             promisingMoveIndex[pos] = INVALID_INDEX;
@@ -130,6 +165,7 @@ class PenteGame {
                     if (promisingMoveIndex[npos] == INVALID_INDEX) {
                         promisingMovesVector.emplace_back(nx, ny);
                         promisingMoveIndex[npos] = promisingMovesVector.size() - 1;
+                        if (outUndo) outUndo->vectorOps.push_back({true, Move(nx, ny)});
                     }
                 }
             }
@@ -171,7 +207,7 @@ class PenteGame {
         return tournamentRulePerimeterBuffer;
     }
 
-    void patchPromisingMovesAfterCaptures(const BitBoard &capturedBits);
+    void patchPromisingMovesAfterCaptures(const BitBoard &capturedBits, Undo *outUndo = nullptr);
 
   public:
     PenteGame(const Config &config = Config::pente());
@@ -179,8 +215,7 @@ class PenteGame {
     // Core game functions
     void reset();
     bool makeMove(const char *move); // Overloaded to accept string moves like "J11"
-    bool makeMove(int x, int y);     // Returns false if illegal
-    // void undoMove();               // Undo last move using stack
+    bool makeMove(int x, int y, Undo *outUndo = nullptr); // Returns false if illegal
 
     // Game state queries
     Player getCurrentPlayer() const { return currentPlayer; }
@@ -201,6 +236,12 @@ class PenteGame {
     Move getRandomPromisingMove() const;
     PenteGame clone() const;
     void syncFrom(const PenteGame &other);
+
+    // Incremental make/unmake: mutates this object in place and returns an Undo
+    // that exactly reverses it via unmakeMove(), instead of cloning per move.
+    // Must be used like a stack - unmake in the exact reverse order of make.
+    Undo makeMoveWithUndo(int x, int y);
+    void unmakeMove(const Undo &undo);
     uint64_t computeHash() const;
     uint64_t getHash() const;
     uint64_t getCanonicalHash(int &outSym) const;

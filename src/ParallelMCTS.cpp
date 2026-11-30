@@ -483,14 +483,39 @@ PenteGame::Move ParallelMCTS::search(const PenteGame &game) {
         injectDirichletNoise();
     tl_slab = nullptr;
 
+    // Root visit floor: applies only once per session (see rootFloorApplied_).
+    // On that first call, temporarily inflate the iteration budget by exactly
+    // the deficit needed to bring every not-yet-solved root child up to
+    // config_.minRootVisits (selectBestMoveIndex() enforces the floor itself);
+    // restored below so callers inspecting config_ afterward still see the
+    // value they set.
+    int requestedMaxIterations = config_.maxIterations;
+    if (config_.minRootVisits > 0 && root_ && !rootFloorApplied_) {
+        int deficit = 0;
+        for (int i = 0; i < root_->childCapacity; ++i) {
+            ThreadSafeNode *child = root_->children[i].load(std::memory_order_acquire);
+            if (child && child->solvedStatus.load(std::memory_order_acquire) != SolvedStatus::UNSOLVED)
+                continue;  // proven subtree: floor already moot
+            int32_t visits = child ? virtualLossManager_->getEffectiveVisits(child) : 0;
+            if (visits < config_.minRootVisits)
+                deficit += config_.minRootVisits - visits;
+        }
+        config_.maxIterations = requestedMaxIterations + deficit;
+        rootFloorApplied_ = true;
+    }
+
     if (config_.numEvalThreads > 0) evalPool_->start();
     workerPool_->start();
 
-    // Scale timeout with iteration count: assume at least 20k iters/sec floor,
-    // with a 60s minimum. For 9M iterations this gives ~450s vs the 136s actually
-    // needed at typical throughput — avoids the 60s hardcoded cutoff.
+    // Scale timeout with iteration count: assume at least 2k iters/sec (measured
+    // throughput for pente_v1_medium — 64ch/3rb — on an idle machine was ~2.4k/sec,
+    // well below the 20k/sec this used to assume), with a 3-minute minimum so a
+    // heavier model or a large reused tree doesn't spuriously cut off a small
+    // interactive request. This is a safety-net ceiling, not an expected duration —
+    // typical throughput on a smaller/fresher tree is much higher than 2k/sec, so
+    // real searches finish well before hitting it.
     auto timeoutMs = std::chrono::milliseconds(
-        std::max(60000LL, static_cast<long long>(config_.maxIterations) / 20LL));
+        std::max(180000LL, static_cast<long long>(config_.maxIterations) / 2LL));
     bool completed = workerPool_->waitForCompletion(timeoutMs);
     if (!completed)
         std::cerr << "Warning: parallel MCTS search timed out\n";
@@ -526,6 +551,7 @@ PenteGame::Move ParallelMCTS::search(const PenteGame &game) {
         }
     }
 
+    config_.maxIterations = requestedMaxIterations;
     return getBestMove();
 }
 
@@ -679,6 +705,10 @@ void ParallelMCTS::reset() {
     totalIterations = 0;
     totalInProgress = 0;
     arenaExhausted_.store(false, std::memory_order_relaxed);
+    // rootFloorApplied_ is intentionally NOT cleared here: reset() also fires
+    // from reuseSubtree()'s "move wasn't already an expanded candidate" fallback,
+    // which happens mid-session any time a played move falls outside the tree's
+    // existing root children -- not the deliberate start of a new session.
 
     // Transposition entries point into the arena just reset above; leaving them
     // would let a later search reuse them as if they were live nodes over memory
@@ -1336,6 +1366,30 @@ int ParallelMCTS::selectBestMoveIndex(ThreadSafeNode *node, const PenteGame &gam
     // parent's own value estimate instead (negated: node->value is in the previous-
     // mover's perspective, i.e. the opponent of node's own mover).
     double fpu = -static_cast<double>(node->value);
+
+    // Root visit floor (Config::minRootVisits): while any not-yet-solved root
+    // move still sits below the floor, force selection to the least-visited such
+    // move instead of scoring by PUCT. Only applies at the root -- deeper nodes
+    // are reached unevenly by design and keep standard, unconstrained PUCT.
+    // Concurrent workers naturally spread across under-floor children because
+    // addVirtualLoss() (called right after select() returns) raises this child's
+    // effective-visits count for the next thread's call, same as ordinary PUCT
+    // relies on to avoid every worker piling onto one path.
+    if (node == root_ && config_.minRootVisits > 0) {
+        int floorIndex = -1;
+        int32_t floorVisits = std::numeric_limits<int32_t>::max();
+        for (int i = 0; i < cap; ++i) {
+            ThreadSafeNode *child = node->children[i].load(std::memory_order_acquire);
+            if (child && child->solvedStatus.load(std::memory_order_acquire) != SolvedStatus::UNSOLVED)
+                continue;  // proven subtree: more visits wouldn't add information
+            int32_t effectiveVisits = child ? virtualLossManager_->getEffectiveVisits(child) : 0;
+            if (effectiveVisits < config_.minRootVisits && effectiveVisits < floorVisits) {
+                floorVisits = effectiveVisits;
+                floorIndex = i;
+            }
+        }
+        if (floorIndex >= 0) return floorIndex;
+    }
 
     int bestIndex = -1;
     double bestValue = -std::numeric_limits<double>::infinity();

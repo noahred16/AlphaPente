@@ -1,34 +1,94 @@
-/*
-Proof Number Search (PNS)
-Each iteration starts at the root until the proof number or disproof number reaches 0
+#ifndef PNS_HPP
+#define PNS_HPP
 
-Win" is relative to the player who made the first move (the Root player).
+#include "PenteGame.hpp"
+#include <chrono>
+#include <cstdint>
+#include <utility>
+#include <vector>
 
-Open Q's:
-- If a node has two parents, and those parents share the same parent, when we backprop the node, wouldnt it get counted
-twice in the grandparent? Yes. Ignore it or use a solution such as "PNS^2" or "GHI".
-- Transposition table stored in RAM or disk or hybrid?
-A high-speed LRU (Least Recently Used) Cache in RAM and a Persistent Key-Value Store on disk.
-Use a packed struct to save bytes. #pragma pack(push, 1) to prevent compiler from adding padding.
+// Depth-first proof-number search (df-pn) for Pente. Proves or disproves whether
+// the side to move at the root (the "attacker") can force a win; a draw counts
+// as a disproof. See df-pns.md for the algorithm this implements.
+//
+// Move generation uses PenteGame::getLegalMoves(), the same dilation-based
+// "promising moves" set MCTS/GumbelMCTS already search over, not literal
+// full-board legality. A proof is therefore sound within that restricted move
+// set rather than over every physically empty square.
+class PNS {
+  public:
+    static constexpr uint32_t INF = 0x7FFFFFFFu; // 2^31 - 1
 
+    struct Config {
+        size_t numBuckets = 1 << 21;     // rounded up to a power of two; 4 nodes/bucket
+        double timeBudgetSeconds = 10.0; // wall-clock budget; <= 0 means unlimited
+        uint64_t maxNodes = 0;           // optional node-count cap; 0 means unlimited
+        double epsilon = 0.25;           // 1+epsilon trick (section 5); 0 gives plain df-pn
+    };
 
-Stages:
-1.) Selection
-- traverse to an unexpanded leaf node.
-- At an OR Node (your turn), selects the child with the smallest Proof Number. We want to prove a win?
-- At an AND Node (opps turn), selects the child with the smallest Disproof number. Opp wants a win?
+    enum class Status { PROVEN, DISPROVEN, UNKNOWN };
 
-2.) Expansion
-- Generate all possible legal moves from that state
-- Check if any are terminal **
-- Nodes get pn=1 dn=1. Wins pn=0 dn=inf. Loss/Draw pn=inf dn=0
+    struct Result {
+        Status status = Status::UNKNOWN;
+        uint64_t nodesVisited = 0;
+        double elapsedSeconds = 0.0;
+        uint32_t rootPhi = 0;
+        uint32_t rootDelta = 0;
+        PenteGame::Player attacker = PenteGame::NONE;
+        std::vector<PenteGame::Move> principalVariation; // populated only when status == PROVEN
+    };
 
-3.) Backpropagation
-- OR Nodes (your turn): pn = min(pn of children) dn = sum(dn of children)
-- AND nodes (opps turn): pn = sum(pn of children) dn = min(dn of children)
+    PNS();
+    explicit PNS(const Config &config);
 
-4.) Termination Check
-- if root pn or dn = 0, end. pn=0, first player wins. dn = 0, lose.
-*/
+    Result solve(const PenteGame &root);
 
-// Plan. We can use a MCTS solver policy value NN to efficiently do PNS. Policy for proofs and Value for disproof.
+  private:
+    struct Node {
+        uint64_t key = 0;
+        uint32_t phi = 0;
+        uint32_t delta = 0;
+        uint32_t work = 0; // 0 means the slot is empty
+        uint32_t reserved = 0;
+    };
+
+    struct ChildVal {
+        uint32_t phi = 1;
+        uint32_t delta = 1;
+    };
+
+    // Upper bound on legal moves at any node (one per board cell) - lets mid()
+    // use fixed-size stack arrays instead of a heap allocation per call.
+    static constexpr size_t kMaxMoves = PenteGame::BOARD_SIZE * PenteGame::BOARD_SIZE;
+
+    Config config_;
+    std::vector<Node> store_;
+    size_t bucketMask_;
+    uint64_t nodesVisited_ = 0;
+    std::chrono::steady_clock::time_point deadline_;
+    bool hasDeadline_ = false;
+    PenteGame::Player attacker_ = PenteGame::NONE;
+
+    const Node *lookup(uint64_t key) const;
+    uint32_t storedWork(uint64_t key) const;
+    void save(uint64_t key, uint32_t phi, uint32_t delta, uint64_t start);
+
+    bool budgetExceeded() const;
+
+    // n is mutated in place (make before recursing, unmake after) rather than
+    // cloned per node - see PenteGame::makeMoveWithUndo()/unmakeMove().
+    std::pair<uint32_t, uint32_t> mid(PenteGame &n, uint32_t thPhi, uint32_t thDelta);
+
+    // Hash of the position after playing mv in n, computed read-only (no
+    // clone/makeMove) by replicating PenteGame's capture detection against its
+    // public bitboards. Used for the transposition lookup of every candidate
+    // move; only the move actually recursed into needs a real clone.
+    uint64_t peekChildKey(const PenteGame &n, PenteGame::Move mv) const;
+
+    void buildPrincipalVariation(const PenteGame &root, Result &result) const;
+
+    static uint32_t sumPhi(const ChildVal *child, size_t count);
+    static uint32_t grow(uint32_t delta2, double epsilon);
+};
+
+#endif // PNS_HPP

@@ -2,6 +2,18 @@
 #include "PenteGame.hpp"
 #include "Zobrist.hpp"
 #include "TranspositionTable.hpp"
+#include <algorithm>
+
+namespace {
+// Legal-move content as an order-independent set, for comparing two games'
+// move lists without depending on promisingMovesVector's internal ordering.
+std::vector<std::pair<int, int>> sortedLegalMoves(const PenteGame &game) {
+    std::vector<std::pair<int, int>> out;
+    for (const auto &m : game.getLegalMoves()) out.emplace_back(m.x, m.y);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+} // namespace
 
 TEST_CASE("PenteGame initial state") {
     PenteGame game;
@@ -918,4 +930,141 @@ TEST_CASE("Canonical hash with asymmetric moves") {
     int sym2 = 0;
     uint64_t hash2 = game2.getCanonicalHash(sym2);
     CHECK(hash1 == hash2);
+}
+
+TEST_CASE("PenteGame makeMoveWithUndo round-trips a plain move exactly") {
+    PenteGame game;
+    game.reset();
+    game.makeMove("K10");
+    game.makeMove("L9");
+
+    uint64_t hashBefore = game.getHash();
+    int moveCountBefore = game.getMoveCount();
+    PenteGame::Player playerBefore = game.getCurrentPlayer();
+    PenteGame::Move lastMoveBefore = game.getLastMove();
+    auto legalBefore = sortedLegalMoves(game);
+
+    PenteGame::Undo undo = game.makeMoveWithUndo(10, 7); // L7, a plain (non-capturing) move
+    CHECK(game.getHash() != hashBefore);
+    CHECK(game.getStoneAt(10, 7) == playerBefore);
+
+    game.unmakeMove(undo);
+
+    CHECK(game.getHash() == hashBefore);
+    CHECK(game.getMoveCount() == moveCountBefore);
+    CHECK(game.getCurrentPlayer() == playerBefore);
+    CHECK(game.getLastMove().x == lastMoveBefore.x);
+    CHECK(game.getLastMove().y == lastMoveBefore.y);
+    CHECK(game.getStoneAt(10, 7) == PenteGame::NONE);
+    CHECK(sortedLegalMoves(game) == legalBefore);
+}
+
+TEST_CASE("PenteGame makeMoveWithUndo round-trips a 2-stone capture exactly") {
+    PenteGame game;
+    game.reset();
+    // Same setup as "PenteGame evaluateMove single capture": B(9,9) W(10,9) B(8,9) W(11,9),
+    // then Black at N10(12,9) captures the two White stones.
+    game.makeMove("K10");
+    game.makeMove("L10");
+    game.makeMove("J10");
+    game.makeMove("M10");
+
+    uint64_t hashBefore = game.getHash();
+    int blackCapBefore = game.getBlackCaptures();
+    int whiteCapBefore = game.getWhiteCaptures();
+    auto legalBefore = sortedLegalMoves(game);
+
+    PenteGame::Undo undo = game.makeMoveWithUndo(12, 9); // N10
+    CHECK(game.getBlackCaptures() == blackCapBefore + 2);
+    CHECK(game.getStoneAt(10, 9) == PenteGame::NONE); // captured White stone gone
+    CHECK(game.getStoneAt(11, 9) == PenteGame::NONE); // captured White stone gone
+
+    game.unmakeMove(undo);
+
+    CHECK(game.getHash() == hashBefore);
+    CHECK(game.getBlackCaptures() == blackCapBefore);
+    CHECK(game.getWhiteCaptures() == whiteCapBefore);
+    CHECK(game.getStoneAt(10, 9) == PenteGame::WHITE); // captured stone restored
+    CHECK(game.getStoneAt(11, 9) == PenteGame::WHITE); // captured stone restored
+    CHECK(game.getStoneAt(12, 9) == PenteGame::NONE);  // placed stone removed
+    CHECK(sortedLegalMoves(game) == legalBefore);
+}
+
+TEST_CASE("PenteGame makeMoveWithUndo round-trips a Keryo 3-stone capture exactly") {
+    PenteGame game(PenteGame::Config::keryoPente());
+    game.reset();
+    // Same setup as "Zobrist hash with Keryo 3-stone captures": B _ O O O B pattern,
+    // Black at O10(13,9) captures L10(10,9), M10(11,9), N10(12,9).
+    game.makeMove("K10");
+    game.makeMove("L10");
+    game.makeMove("J10");
+    game.makeMove("M10");
+    game.makeMove("J9");
+    game.makeMove("N10");
+
+    uint64_t hashBefore = game.getHash();
+    int blackCapBefore = game.getBlackCaptures();
+    auto legalBefore = sortedLegalMoves(game);
+
+    PenteGame::Undo undo = game.makeMoveWithUndo(13, 9); // O10
+    CHECK(game.getBlackCaptures() == blackCapBefore + 3);
+    CHECK(game.getStoneAt(10, 9) == PenteGame::NONE);
+    CHECK(game.getStoneAt(11, 9) == PenteGame::NONE);
+    CHECK(game.getStoneAt(12, 9) == PenteGame::NONE);
+
+    game.unmakeMove(undo);
+
+    CHECK(game.getHash() == hashBefore);
+    CHECK(game.getBlackCaptures() == blackCapBefore);
+    CHECK(game.getStoneAt(10, 9) == PenteGame::WHITE);
+    CHECK(game.getStoneAt(11, 9) == PenteGame::WHITE);
+    CHECK(game.getStoneAt(12, 9) == PenteGame::WHITE);
+    CHECK(game.getStoneAt(13, 9) == PenteGame::NONE);
+    CHECK(sortedLegalMoves(game) == legalBefore);
+}
+
+TEST_CASE("PenteGame makeMoveWithUndo matches makeMove ply-by-ply, including through captures") {
+    // One game driven by the new incremental path, one by the existing (trusted)
+    // clone-free plain makeMove() path, playing the identical move sequence -
+    // including a capture - and compared at every ply.
+    PenteGame incremental;
+    incremental.reset();
+    PenteGame reference;
+    reference.reset();
+
+    const std::vector<std::pair<int, int>> moves = {
+        {9, 9},   // K10 (black, center)
+        {10, 9},  // L10 (white)
+        {8, 9},   // J10 (black)
+        {11, 9},  // M10 (white)
+        {12, 9},  // N10 (black) - captures L10, M10
+    };
+
+    std::vector<PenteGame::Undo> undoStack;
+    for (auto [x, y] : moves) {
+        undoStack.push_back(incremental.makeMoveWithUndo(x, y));
+        reference.makeMove(x, y);
+
+        CHECK(incremental.getHash() == reference.getHash());
+        CHECK(incremental.getMoveCount() == reference.getMoveCount());
+        CHECK(incremental.getCurrentPlayer() == reference.getCurrentPlayer());
+        CHECK(incremental.getBlackCaptures() == reference.getBlackCaptures());
+        CHECK(incremental.getWhiteCaptures() == reference.getWhiteCaptures());
+        CHECK(sortedLegalMoves(incremental) == sortedLegalMoves(reference));
+    }
+
+    PenteGame freshReference;
+    freshReference.reset();
+    auto freshLegal = sortedLegalMoves(freshReference);
+
+    for (auto it = undoStack.rbegin(); it != undoStack.rend(); ++it) {
+        incremental.unmakeMove(*it);
+    }
+
+    CHECK(incremental.getHash() == freshReference.getHash());
+    CHECK(incremental.getMoveCount() == 0);
+    CHECK(incremental.getCurrentPlayer() == PenteGame::BLACK);
+    CHECK(incremental.getBlackCaptures() == 0);
+    CHECK(incremental.getWhiteCaptures() == 0);
+    CHECK(sortedLegalMoves(incremental) == freshLegal);
 }

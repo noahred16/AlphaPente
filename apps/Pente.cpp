@@ -1,5 +1,6 @@
 #include "Evaluator.hpp"
 #include "GameUtils.hpp"
+#include "GumbelMCTS.hpp"
 #include "MCTS.hpp"
 #include "ParallelMCTS.hpp"
 #include "PenteGame.hpp"
@@ -16,16 +17,29 @@ int main(int argc, char *argv[]) {
     int boardSize = 19;
     bool nonInteractive = false;
     bool useSerial = false;
+    bool useGumbel = false;
+    int gumbelMaxConsidered = 16;
     bool useUniform = false;
     bool jsonOutput = false;
     bool boardOnly = false;
+    int minRootVisits = 0;
     std::string promisingMovesArg;
     std::string nnPath;
+    // Mirrors NNModel.hpp's AlphaNetImpl::kChannels/kResBlocks defaults — not
+    // referenced directly since NNModel.hpp is only included under WITH_TORCH,
+    // but this file (unlike Generate.cpp/Train.cpp/Benchmark.cpp) also builds
+    // without it.
+    int channels = 128;
+    int resBlocks = 8;
+    bool channelsExplicit = false;
+    bool resBlocksExplicit = false;
     int opt;
-    while ((opt = getopt(argc, argv, "no:suNp:b:B:jDM:h")) != -1) {
+    while ((opt = getopt(argc, argv, "no:sgm:uNp:b:B:jDM:hc:r:v:")) != -1) {
         if (opt == 'o') numOffsets = std::atoi(optarg);
         else if (opt == 'n') nonInteractive = true;
         else if (opt == 's') useSerial = true;
+        else if (opt == 'g') useGumbel = true;
+        else if (opt == 'm') gumbelMaxConsidered = std::atoi(optarg);
         else if (opt == 'j') { jsonOutput = true; nonInteractive = true; }
         else if (opt == 'D') boardOnly = true;
         else if (opt == 'M') promisingMovesArg = optarg;
@@ -34,6 +48,9 @@ int main(int argc, char *argv[]) {
         else if (opt == 'p') nnPath = optarg;
         else if (opt == 'b') batchSize = std::atoi(optarg);
         else if (opt == 'B') boardSize = std::max(1, std::min(19, std::atoi(optarg)));
+        else if (opt == 'c') { channels = std::atoi(optarg); channelsExplicit = true; }
+        else if (opt == 'r') { resBlocks = std::atoi(optarg); resBlocksExplicit = true; }
+        else if (opt == 'v') minRootVisits = std::atoi(optarg);
         else if (opt == 'h') {
             std::cout <<
                 "Usage: pente [options] [\"move string\"] [iterations]\n"
@@ -46,10 +63,21 @@ int main(int argc, char *argv[]) {
                 "  -p <path>       Use NN evaluator at custom path\n"
                 "  -b <size>       Eval batch size (default: 512)\n"
                 "  -B <size>       Board size, NxN centered board (default: 19)\n"
+                "  -c <n>          NN channels (default: 128, or read from manifest.json\n"
+                "                  next to the checkpoint if present) — must match the checkpoint\n"
+                "  -r <n>          NN res blocks (default: 8, or read from manifest.json\n"
+                "                  next to the checkpoint if present) — must match the checkpoint\n"
                 "  -n              Non-interactive: run search once and exit\n"
                 "  -s              Use serial (single-threaded) MCTS\n"
+                "  -g              Use Gumbel MCTS (Sequential Halving) instead of PUCT\n"
+                "  -m <n>          Gumbel: root actions considered (default: 16)\n"
                 "  -u              Use uniform random evaluator\n"
                 "  -o <n>          Number of move offsets for heuristic (default: 16)\n"
+                "  -v <n>          Minimum visits forced onto every legal root move before\n"
+                "                  normal PUCT refinement runs, in addition to the requested\n"
+                "                  iteration count (default: 0 = disabled). Parallel search\n"
+                "                  only (ignored with -s). Carries over to every subsequent\n"
+                "                  move in the interactive loop.\n"
                 "  -j              Print one JSON object (search stats + top moves) instead\n"
                 "                  of human-readable text; implies -n\n"
                 "  -D              Print the board for the given position and exit (no search)\n"
@@ -61,6 +89,16 @@ int main(int argc, char *argv[]) {
                 "  NUM_THREADS     Worker threads for parallel MCTS (default: nproc)\n"
                 "  ARENA_SIZE_GB   Tree arena size in GB (default: 2)\n";
             return 0;
+        }
+    }
+
+    bool archAutoDetected = false;
+    if (!nnPath.empty() && (!channelsExplicit || !resBlocksExplicit)) {
+        int manifestChannels = 0, manifestResBlocks = 0;
+        if (GameUtils::nnArchFromManifest(nnPath, manifestChannels, manifestResBlocks)) {
+            if (!channelsExplicit) channels = manifestChannels;
+            if (!resBlocksExplicit) resBlocks = manifestResBlocks;
+            archAutoDetected = true;
         }
     }
 
@@ -102,7 +140,11 @@ int main(int argc, char *argv[]) {
     if (!quiet) {
         if (boardSize != 19) std::cout << "Board size: " << boardSize << "x" << boardSize << std::endl;
         std::cout << "Num offsets: " << numOffsets << std::endl;
-        if (!nnPath.empty()) std::cout << "Evaluator: NN (" << nnPath << ")" << std::endl;
+        if (!nnPath.empty()) {
+            std::cout << "Evaluator: NN (" << nnPath << ")" << std::endl;
+            std::cout << "  Architecture: " << channels << " channels, " << resBlocks << " res blocks"
+                       << (archAutoDetected ? " (from manifest.json)" : "") << std::endl;
+        }
     }
     PenteGame game(penteConfig);
     game.reset();
@@ -144,12 +186,36 @@ int main(int argc, char *argv[]) {
 #ifdef WITH_TORCH
     std::unique_ptr<NNEvaluator> nnEval;
     if (!nnPath.empty()) {
-        nnEval = std::make_unique<NNEvaluator>(nnPath);
+        nnEval = std::make_unique<NNEvaluator>(nnPath, channels, resBlocks);
         evaluator = nnEval.get();
     }
 #endif
 
-    if (useSerial) {
+    if (useSerial && minRootVisits > 0 && !quiet) {
+        std::cout << "Note: -v (root visit floor) is ignored with -s (serial search)\n";
+    }
+    if (useGumbel && (useSerial || minRootVisits > 0) && !quiet) {
+        std::cout << "Note: -s and -v don't apply to -g (Gumbel search uses Sequential Halving, not PUCT)\n";
+    }
+
+    if (useGumbel) {
+        if (nonInteractive || jsonOutput) {
+            GumbelSearch::Config config;
+            config.tree.numSimulations = mctsIterations;
+            config.tree.maxConsideredActions = gumbelMaxConsidered;
+            config.tree.seed = 42;
+            config.numThreads = GameUtils::numThreadsFromEnv();
+            GumbelSearch mcts(config, evaluator);
+            if (jsonOutput)
+                GameUtils::runSearchAndReportJSON(mcts, game);
+            else
+                GameUtils::runSearchAndReport(mcts, game);
+        } else {
+            GameUtils::interactiveSearchLoopGumbel(evaluator, mctsIterations, gumbelMaxConsidered,
+                                                    GameUtils::numThreadsFromEnv(), /*gumbelNoise=*/true,
+                                                    /*seed=*/42, game);
+        }
+    } else if (useSerial) {
         MCTS::Config config;
         config.maxIterations = mctsIterations;
         config.explorationConstant = explorationConstant;
@@ -174,6 +240,7 @@ int main(int argc, char *argv[]) {
         config.evaluationBatchSize = batchSize;
         config.arenaSize = GameUtils::arenaSizeFromEnv(2);  // 2 GB default; override with ARENA_SIZE_GB
         config.evaluator = evaluator;
+        config.minRootVisits = minRootVisits;
 
         ParallelMCTS mcts(config);
         if (jsonOutput)
