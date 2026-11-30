@@ -63,9 +63,12 @@ static double computeValLoss(AlphaNet &model, const ReplayBuffer &val, torch::De
     return totalLoss / numBatches;
 }
 
-static void trainModel(AlphaNet &model, const ReplayBuffer &buf, int gradientSteps,
-                       torch::Device device, int batchSize, float learningRate,
-                       float weightDecay, float valueLossWeight) {
+// Returns this round's running-average train loss (policy + weighted value),
+// in the same units as computeValLoss's return, so callers can track the
+// train-val gap round over round.
+static double trainModel(AlphaNet &model, const ReplayBuffer &buf, int gradientSteps,
+                         torch::Device device, int batchSize, float learningRate,
+                         float weightDecay, float valueLossWeight) {
     model->train();
     model->to(device);
 
@@ -82,6 +85,8 @@ static void trainModel(AlphaNet &model, const ReplayBuffer &buf, int gradientSte
     int64_t n             = buf.size();
     double  totalPolicy   = 0.0;
     double  totalValue    = 0.0;
+    double  ap            = 0.0;
+    double  av            = 0.0;
     int     reportEvery   = std::max(1, gradientSteps / 10);
 
     std::cout << "  baseline policy loss (uniform): ~5.89\n";
@@ -109,9 +114,9 @@ static void trainModel(AlphaNet &model, const ReplayBuffer &buf, int gradientSte
         totalPolicy += pLoss.item<double>();
         totalValue  += vLoss.item<double>();
 
+        ap = totalPolicy / (step + 1);
+        av = totalValue  / (step + 1);
         if ((step + 1) % reportEvery == 0 || step + 1 == gradientSteps) {
-            double ap = totalPolicy / (step + 1);
-            double av = totalValue  / (step + 1);
             std::cout << "  step " << std::setw(4) << (step + 1) << "/" << gradientSteps
                       << "  policy: " << std::fixed << std::setprecision(4) << ap
                       << "  value: "  << std::setprecision(4) << av
@@ -120,6 +125,7 @@ static void trainModel(AlphaNet &model, const ReplayBuffer &buf, int gradientSte
     }
 
     model->eval();
+    return ap + valueLossWeight * av;
 }
 
 int main(int argc, char *argv[]) {
@@ -255,7 +261,7 @@ int main(int argc, char *argv[]) {
         ? computeValLoss(model, valBuf, device, batchSize, valueLossWeight)
         : std::numeric_limits<double>::infinity();
 
-    trainModel(model, trainBuf, gradientSteps, device, batchSize, learningRate, weightDecay, valueLossWeight);
+    double trainLoss = trainModel(model, trainBuf, gradientSteps, device, batchSize, learningRate, weightDecay, valueLossWeight);
 
     double candidateValLoss = computeValLoss(model, valBuf, device, batchSize, valueLossWeight);
     bool promote = !hasBaseline || candidateValLoss <= baselineValLoss * valGateTolerance;
@@ -285,7 +291,9 @@ int main(int argc, char *argv[]) {
         std::cout << "{\"status\": \"ok\""
                    << ", \"promoted\": " << (promote ? "true" : "false")
                    << ", \"val_loss\": " << candidateValLoss
+                   << ", \"train_loss\": " << trainLoss
                    << ", \"baseline_val_loss\": " << (hasBaseline ? std::to_string(baselineValLoss) : "null")
+                   << ", \"gradient_steps\": " << gradientSteps
                    << ", \"iter_path\": \"" << iterPath << "\""
                    << ", \"best_path\": \"" << bestPath << "\""
                    << "}\n";

@@ -26,6 +26,7 @@ Usage:
 import argparse
 import datetime
 import json
+import math
 import shutil
 import subprocess
 import sys
@@ -38,6 +39,19 @@ import benchmark
 import model
 
 GENERATE_BIN = model.BUILD_DIR / "generate"
+
+# Replay-ratio experiment (2026-11-27): Train.cpp's old auto-computed step
+# count (buffer_size / batch_size, floored by min_grad_steps) sizes each
+# round's training to the whole buffer, not to what's actually new. With the
+# buffer pinned at its 62,500 cap and ~700 new positions/round, that's ~85
+# passes over each position's lifetime in the buffer before eviction --
+# AlphaGo Zero's own loop runs closer to 1-2. REPLAY_RATIO instead sizes each
+# round's steps to the new positions this round actually generated, so each
+# position gets used a roughly constant number of times regardless of how
+# full the buffer is. MIN/MAX bound it against unusually small/large rounds.
+REPLAY_RATIO         = 9
+MIN_STEPS_PER_ROUND  = 20
+MAX_STEPS_PER_ROUND  = 300
 
 
 def check_binaries():
@@ -92,9 +106,11 @@ def run_generate(config: dict, game_type: str):
     return result, _parse_json_line(result)
 
 
-def run_train(config: dict, game_type: str):
+def run_train(config: dict, game_type: str, new_positions: int):
     m, t = config["model"], config["train"]
     run_dir = Path("training") / "models" / "runs" / config["name"]
+    steps = min(MAX_STEPS_PER_ROUND, max(MIN_STEPS_PER_ROUND,
+                math.ceil(REPLAY_RATIO * new_positions / t["batch_size"])))
     args = [
         str(model.TRAIN_BIN),
         "-g", game_type,
@@ -107,7 +123,7 @@ def run_train(config: dict, game_type: str):
         "-v", str(t["value_loss_weight"]),
         "-f", str(t["val_fraction"]),
         "-G", str(t["val_gate_tolerance"]),
-        "-m", str(t["min_grad_steps"]),
+        "-t", str(steps),
         "-c", str(m["channels"]),
         "-r", str(m["res_blocks"]),
         "-j",
@@ -123,11 +139,10 @@ def fail(result: subprocess.CompletedProcess, message: str):
 
 
 # ── Elo ladder ────────────────────────────────────────────────────────────────
-# elo.json: one roster entry per rated checkpoint. Base entry (the last
-# bootstrapped model, i.e. whatever best_model.pt is when self-play first
-# starts) is hardcoded to benchmark.ELO_BASE_RATING; every 10 self-play
-# rounds after that, the current best_model.pt is rated against the most
-# recent roster entry.
+# elo.json: one roster entry per rated checkpoint. Base entry (the pinned
+# anchor, benchmark.FIXED_ANCHOR_CYCLE) is hardcoded to
+# benchmark.ELO_BASE_RATING; every 10 self-play rounds after that, the
+# current best_model.pt is rated against that same pinned anchor.
 
 def elo_path(name: str) -> Path:
     return model.run_dir(name) / "elo.json"
@@ -154,10 +169,10 @@ def ensure_base_elo_entry(name: str) -> list:
     roster = load_roster(name)
     if roster:
         return roster
-    base_path = benchmark.resolve_best_iter_path(name)
+    anchor_path = benchmark.fixed_anchor_path(name)
     roster = [{
-        "cycle": int(base_path.stem.removeprefix("model_iter")),
-        "iter_path": str(base_path),
+        "cycle": benchmark.FIXED_ANCHOR_CYCLE,
+        "iter_path": str(anchor_path),
         "elo": benchmark.ELO_BASE_RATING,
         "anchor_cycle": None,
         "score_pct": None,
@@ -174,28 +189,20 @@ def update_elo_roster(config: dict, game_type: str, name: str):
     if roster[-1]["cycle"] == cycle:
         return  # best_model.pt hasn't moved since the last check -- nothing new to rate
 
-    anchor = roster[-1]
-    score = benchmark.elo_match(config, game_type, candidate_path, Path(anchor["iter_path"]))
-    if score in (0.0, 100.0) and len(roster) >= 2:
-        # Shutout against the closest anchor -- the log-odds formula blows up
-        # at the exact edges, so fall back one step to a (presumably) less
-        # lopsided comparison instead. elo_from_score's own clamp is the
-        # final safety net if even this saturates.
-        anchor = roster[-2]
-        score = benchmark.elo_match(config, game_type, candidate_path, Path(anchor["iter_path"]))
-
-    elo = benchmark.elo_from_score(score, anchor["elo"])
+    score = benchmark.anchor_eval(config, game_type, candidate_path)
+    elo = benchmark.elo_from_score(score, benchmark.ELO_BASE_RATING)
     roster.append({
         "cycle": cycle,
         "iter_path": str(candidate_path),
         "elo": elo,
-        "anchor_cycle": anchor["cycle"],
+        "anchor_cycle": benchmark.FIXED_ANCHOR_CYCLE,
         "score_pct": score,
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     })
     save_roster(name, roster)
+    anchor_label = benchmark.fixed_anchor_path(name).stem
     tqdm.write(f"  elo: {candidate_path.stem} rated {elo:.0f} "
-               f"({score:.1f}% vs {Path(anchor['iter_path']).stem} @ {anchor['elo']:.0f})")
+               f"({score:.1f}% vs anchor {anchor_label})")
 
 
 def selfplay(config: dict, bootstrap_manifest: dict, rounds: int):
@@ -217,7 +224,7 @@ def selfplay(config: dict, bootstrap_manifest: dict, rounds: int):
         # what the promotion arena below plays the candidate against.
         shutil.copy(model.best_model_path(name), snapshot_path)
 
-        train_result, train_payload = run_train(config, game_type)
+        train_result, train_payload = run_train(config, game_type, gen_payload["positions"])
         if train_payload is None:
             tqdm.write("")
             fail(train_result, f"Training failed on round {i + 1}/{rounds}.")
@@ -244,6 +251,8 @@ def selfplay(config: dict, bootstrap_manifest: dict, rounds: int):
                 "cycle": cycle,
                 "phase": "selfplay",
                 "val_loss": train_payload["val_loss"],
+                "train_loss": train_payload["train_loss"],
+                "gradient_steps": train_payload["gradient_steps"],
                 "promoted": promoted,
                 "arena_score_pct": arena_score,
                 "iter_path": train_payload["iter_path"],
@@ -255,7 +264,9 @@ def selfplay(config: dict, bootstrap_manifest: dict, rounds: int):
         status = "promoted" if promoted else "not promoted"
         tqdm.write(f"  round {i + 1}: +{gen_payload['positions']} positions "
                    f"(entropy {gen_payload['avg_policy_entropy']:.3f}), "
-                   f"val {train_payload['val_loss']:.4f} ({status})")
+                   f"{train_payload['gradient_steps']} steps, "
+                   f"val {train_payload['val_loss']:.4f} train {train_payload['train_loss']:.4f} "
+                   f"({status})")
 
         if count_selfplay_rounds(name) % 10 == 0:
             update_elo_roster(config, game_type, name)

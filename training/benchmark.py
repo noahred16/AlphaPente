@@ -30,9 +30,9 @@ Also provides promotion_arena(), called by selfplay.py after each round's
 train call: confirms a val-loss-gated promotion with real games against the
 pre-promotion best_model.pt before letting it stick.
 
-Also provides elo_match()/elo_from_score(), used by selfplay.py to maintain
-a rolling Elo ladder (elo.json per run): every 10 self-play rounds, the
-current best_model.pt is rated against the most recent roster entry.
+Also provides anchor_eval()/elo_from_score(), used by selfplay.py to
+maintain a fixed-anchor Elo ladder (elo.json per run): every 10 self-play
+rounds, the current best_model.pt is rated against one pinned checkpoint.
 
 Usage:
     python training/benchmark.py [config_name]
@@ -78,23 +78,34 @@ ESCALATION_THRESHOLD = 90.0
 # promote on its own. Val loss is measured against a held-out slice of that
 # round's own self-play buffer, which can't tell "actually plays better" apart
 # from "fit this round's buffer slightly differently" — so require a real-game
-# edge too before the promotion sticks. 400 sims/side matches self-play's own
-# sims (fast enough not to dominate round time); threshold is on *expected*
-# score so a draw-heavy "basically even" result correctly fails to promote
-# rather than needing an outright plurality of wins.
+# edge too before the promotion sticks. 400 sims/side is kept fixed even as
+# self-play's own sims rise (2026-11-28: self-play moved to 1600) -- this
+# gate's job is a fast, cheap sanity check every round, not a search-depth-
+# matched evaluation, and 20 games at the candidate's full self-play depth
+# would multiply round time by the same factor self-play itself just took on.
+# Threshold is on *expected* score so a draw-heavy "basically even" result
+# correctly fails to promote rather than needing an outright plurality of wins.
 PROMOTION_SNAPSHOT_NAME = "prev_best_snapshot.pt"
 PROMOTION_ARENA_GAMES = 20
 PROMOTION_ARENA_SIMS = 400
 PROMOTION_GATE_THRESHOLD = 52.5  # expected score %, same units as score_pct
 
-# Elo ladder (selfplay.py): every 10 self-play rounds, rate the current
-# best_model.pt against the most recent roster entry and derive an Elo via
-# the standard logistic formula. Base entry (the last bootstrapped model) is
-# hardcoded to ELO_BASE_RATING; everything else is relative to it.
-ELO_ARENA_GAMES = 20
-ELO_ARENA_SIMS = 400
+# Fixed-anchor Elo eval (selfplay.py): every 10 self-play rounds, rate the
+# current best_model.pt against ONE pinned checkpoint (FIXED_ANCHOR_CYCLE)
+# and derive an Elo via the standard logistic formula. This replaced an
+# earlier design that re-anchored each measurement against the previous
+# roster entry: chaining noisy 20-game matches compounds error round over
+# round, since each new rating depends on the last one's noise rather than
+# a fixed ground truth. Pinning to one checkpoint, at 100 games instead of
+# 20, keeps every measurement independent and tight enough (~±9% vs ~±20%
+# at 95% CI) to resolve the kind of score deltas self-play rounds actually
+# produce. The anchor's own rating is ELO_BASE_RATING by definition;
+# everything else is relative to it.
+FIXED_ANCHOR_CYCLE = 170
+FIXED_ANCHOR_GAMES = 100
+FIXED_ANCHOR_SIMS = 400
 ELO_BASE_RATING = 1000.0
-_ELO_SCORE_CLAMP = 0.025  # avoid -inf/+inf on an exact 0/20 or 20/20 sweep
+_ELO_SCORE_CLAMP = 0.025  # avoid -inf/+inf on an exact 0/N or N/N sweep
 
 # (suite label as Benchmark.cpp records it, extra CLI args to produce it)
 # Bootstrap checkpoints get the full battery. Self-play checkpoints skip the
@@ -327,22 +338,27 @@ def promotion_arena(config: dict, game_type: str, candidate: Path, prev_best_sna
                       if r["checkpoint"] == rel and r["evaluator"] == label))
 
 
-def elo_match(config: dict, game_type: str, candidate: Path, anchor: Path) -> float:
-    """Candidate vs. anchor (a roster entry's iter_path), paired fixed-opening
-    arena. Returns the raw expected score (0-100); recorded in benchmark.csv
-    like any other arena run."""
+def fixed_anchor_path(name: str) -> Path:
+    return model.run_dir(name) / f"model_iter{FIXED_ANCHOR_CYCLE:04d}.pt"
+
+
+def anchor_eval(config: dict, game_type: str, candidate: Path) -> float:
+    """Candidate vs. the pinned anchor checkpoint, paired fixed-opening arena.
+    Returns the raw expected score (0-100); recorded in benchmark.csv like
+    any other arena run."""
+    name = config["name"]
+    anchor = fixed_anchor_path(name)
     result = run_one(config, game_type, candidate,
-                     ["-a", "-G", str(ELO_ARENA_GAMES),
-                      "-S", str(ELO_ARENA_SIMS), "-T", str(ELO_ARENA_SIMS),
+                     ["-a", "-G", str(FIXED_ANCHOR_GAMES),
+                      "-S", str(FIXED_ANCHOR_SIMS), "-T", str(FIXED_ANCHOR_SIMS),
                       "-P", str(anchor)])
     if result.returncode != 0:
         print(result.stdout)
         print(result.stderr, file=sys.stderr)
-        sys.exit("Elo arena failed.")
+        sys.exit("Fixed-anchor arena failed.")
 
-    name = config["name"]
     rel = str(candidate.relative_to(model.REPO_ROOT))
-    label = arena_label(ELO_ARENA_SIMS).replace("heuristic", anchor.stem)
+    label = arena_label(FIXED_ANCHOR_SIMS).replace("heuristic", anchor.stem)
     return float(next(r["score_pct"] for r in reversed(read_results(name))
                       if r["checkpoint"] == rel and r["evaluator"] == label))
 

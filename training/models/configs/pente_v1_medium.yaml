@@ -34,7 +34,7 @@ bootstrap_training:
 # constants (62500/625) — not wired to this config yet.
 self_play:
   games_per_round: 30
-  simulations: 400
+  simulations: 1600
   dirichlet_alpha: 0.3
   dirichlet_epsilon: 0.25
   exploration_dropoff: 8
