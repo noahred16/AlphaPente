@@ -31,6 +31,8 @@ int main(int argc, char *argv[]) {
     // without it.
     int channels = 128;
     int resBlocks = 8;
+    bool channelsExplicit = false;
+    bool resBlocksExplicit = false;
     int opt;
     while ((opt = getopt(argc, argv, "no:sgm:uNp:b:B:jDM:hc:r:v:")) != -1) {
         if (opt == 'o') numOffsets = std::atoi(optarg);
@@ -46,8 +48,8 @@ int main(int argc, char *argv[]) {
         else if (opt == 'p') nnPath = optarg;
         else if (opt == 'b') batchSize = std::atoi(optarg);
         else if (opt == 'B') boardSize = std::max(1, std::min(19, std::atoi(optarg)));
-        else if (opt == 'c') channels = std::atoi(optarg);
-        else if (opt == 'r') resBlocks = std::atoi(optarg);
+        else if (opt == 'c') { channels = std::atoi(optarg); channelsExplicit = true; }
+        else if (opt == 'r') { resBlocks = std::atoi(optarg); resBlocksExplicit = true; }
         else if (opt == 'v') minRootVisits = std::atoi(optarg);
         else if (opt == 'h') {
             std::cout <<
@@ -61,8 +63,10 @@ int main(int argc, char *argv[]) {
                 "  -p <path>       Use NN evaluator at custom path\n"
                 "  -b <size>       Eval batch size (default: 512)\n"
                 "  -B <size>       Board size, NxN centered board (default: 19)\n"
-                "  -c <n>          NN channels (default: 128) — must match the checkpoint\n"
-                "  -r <n>          NN res blocks (default: 8) — must match the checkpoint\n"
+                "  -c <n>          NN channels (default: 128, or read from manifest.json\n"
+                "                  next to the checkpoint if present) — must match the checkpoint\n"
+                "  -r <n>          NN res blocks (default: 8, or read from manifest.json\n"
+                "                  next to the checkpoint if present) — must match the checkpoint\n"
                 "  -n              Non-interactive: run search once and exit\n"
                 "  -s              Use serial (single-threaded) MCTS\n"
                 "  -g              Use Gumbel MCTS (Sequential Halving) instead of PUCT\n"
@@ -85,6 +89,16 @@ int main(int argc, char *argv[]) {
                 "  NUM_THREADS     Worker threads for parallel MCTS (default: nproc)\n"
                 "  ARENA_SIZE_GB   Tree arena size in GB (default: 2)\n";
             return 0;
+        }
+    }
+
+    bool archAutoDetected = false;
+    if (!nnPath.empty() && (!channelsExplicit || !resBlocksExplicit)) {
+        int manifestChannels = 0, manifestResBlocks = 0;
+        if (GameUtils::nnArchFromManifest(nnPath, manifestChannels, manifestResBlocks)) {
+            if (!channelsExplicit) channels = manifestChannels;
+            if (!resBlocksExplicit) resBlocks = manifestResBlocks;
+            archAutoDetected = true;
         }
     }
 
@@ -126,7 +140,11 @@ int main(int argc, char *argv[]) {
     if (!quiet) {
         if (boardSize != 19) std::cout << "Board size: " << boardSize << "x" << boardSize << std::endl;
         std::cout << "Num offsets: " << numOffsets << std::endl;
-        if (!nnPath.empty()) std::cout << "Evaluator: NN (" << nnPath << ")" << std::endl;
+        if (!nnPath.empty()) {
+            std::cout << "Evaluator: NN (" << nnPath << ")" << std::endl;
+            std::cout << "  Architecture: " << channels << " channels, " << resBlocks << " res blocks"
+                       << (archAutoDetected ? " (from manifest.json)" : "") << std::endl;
+        }
     }
     PenteGame game(penteConfig);
     game.reset();

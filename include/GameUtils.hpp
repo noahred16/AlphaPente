@@ -77,6 +77,15 @@ class GameUtils {
     // Zobrist hash formatting: fixed-width lowercase hex, e.g. for -Z output
     // and JSON position identifiers. Matches what api/zobrist.py expects.
     static std::string hashToHex(uint64_t hash);
+
+    // Looks for a manifest.json next to checkpointPath (same directory, as
+    // written by training/model.py) and reads its "model": {"channels",
+    // "res_blocks"} fields. Lets callers default the NN architecture flags
+    // to whatever the checkpoint was actually trained with instead of
+    // requiring -c/-r to be passed by hand and kept in sync. Returns false,
+    // leaving outChannels/outResBlocks untouched, if no manifest.json is
+    // found there or it's missing either field.
+    static bool nnArchFromManifest(const std::string &checkpointPath, int &outChannels, int &outResBlocks);
 };
 
 #endif // GAMEUTILS_HPP

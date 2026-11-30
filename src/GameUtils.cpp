@@ -5,10 +5,12 @@
 #include "PenteGame.hpp"
 #include "Profiler.hpp"
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <ctime>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <csignal>
@@ -127,6 +129,39 @@ std::string GameUtils::hashToHex(uint64_t hash) {
     std::ostringstream oss;
     oss << std::hex << std::setfill('0') << std::setw(16) << hash;
     return oss.str();
+}
+
+// Scans raw JSON text for "key": <int> and returns the int. No JSON library
+// is used anywhere else in this codebase, so this matches house style rather
+// than pulling one in for two known, flat integer fields.
+static bool readJsonIntField(const std::string &content, const std::string &key, int &out) {
+    size_t pos = content.find("\"" + key + "\"");
+    if (pos == std::string::npos) return false;
+    pos = content.find(':', pos);
+    if (pos == std::string::npos) return false;
+    pos++;
+    while (pos < content.size() && std::isspace(static_cast<unsigned char>(content[pos]))) pos++;
+    size_t start = pos;
+    while (pos < content.size() && std::isdigit(static_cast<unsigned char>(content[pos]))) pos++;
+    if (pos == start) return false;
+    out = std::atoi(content.substr(start, pos - start).c_str());
+    return true;
+}
+
+bool GameUtils::nnArchFromManifest(const std::string &checkpointPath, int &outChannels, int &outResBlocks) {
+    std::filesystem::path manifestPath = std::filesystem::path(checkpointPath).parent_path() / "manifest.json";
+    std::ifstream f(manifestPath);
+    if (!f) return false;
+    std::stringstream ss;
+    ss << f.rdbuf();
+    std::string content = ss.str();
+
+    int channels = 0, resBlocks = 0;
+    if (!readJsonIntField(content, "channels", channels)) return false;
+    if (!readJsonIntField(content, "res_blocks", resBlocks)) return false;
+    outChannels = channels;
+    outResBlocks = resBlocks;
+    return true;
 }
 
 size_t GameUtils::arenaSizeFromEnv(size_t defaultGb) {
