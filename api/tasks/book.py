@@ -8,6 +8,8 @@ from api.celery_app import celery_app
 from api.engine import run_search
 from api.kv_store import (
     add_parent_edge,
+    dedupe_symmetric_allowed_moves,
+    dedupe_symmetric_moves,
     delete_position_if_orphaned,
     find_deepest_promising_leaf,
     get_book_db,
@@ -124,6 +126,13 @@ def _search_and_save(moves: list[str], iterations: int, db: Rdict) -> dict:
         save_entry(moves, job_status=JobStatus.FAILED.value, db=db)
         raise
 
+    # The engine itself has no symmetry awareness, so a position with a
+    # residual symmetry (the forced center opening, say) routinely explores
+    # several literal cells that are actually the same logical choice -
+    # collapse those before anything derived from result["topMoves"] gets
+    # computed or persisted. See dedupe_symmetric_moves's own docstring.
+    result["topMoves"] = dedupe_symmetric_moves(moves, result["topMoves"])
+
     # A move the engine itself found and ranked is, by definition, in
     # scope for this position's proof - union it into allowedMoves rather
     # than leaving it to require a separate manual approval. Preserves
@@ -134,7 +143,7 @@ def _search_and_save(moves: list[str], iterations: int, db: Rdict) -> dict:
     _, hash_hex_before_save, _ = canonicalize(moves)
     existing_allowed = (get_entry(hash_hex_before_save, db=db) or {}).get("allowedMoves") or []
     engine_moves = [m["move"] for m in result["topMoves"]]
-    merged_allowed = list(dict.fromkeys([*existing_allowed, *engine_moves]))
+    merged_allowed = dedupe_symmetric_allowed_moves(moves, [*existing_allowed, *engine_moves])
 
     hash_hex = save_entry(moves, job_status=JobStatus.IDLE.value, result=result, allowed_moves=merged_allowed, db=db)
 
@@ -253,7 +262,15 @@ def set_allowed_moves(moves: list[str], allowed_moves: list[str], db: Rdict | No
     """
     db = db if db is not None else get_book_db()
     _, hash_hex, _ = canonicalize(moves)
-    previously_allowed = (get_entry(hash_hex, db=db) or {}).get("allowedMoves") or []
+    # Deduping both sides (not just the incoming list) means a position that
+    # already has stale symmetric duplicates in its stored allowedMoves (from
+    # before this check existed) self-heals the next time it's touched here,
+    # rather than persisting forever - same self-healing spirit as the rest
+    # of this codebase's approach to schema/behavior changes.
+    previously_allowed = dedupe_symmetric_allowed_moves(
+        moves, (get_entry(hash_hex, db=db) or {}).get("allowedMoves") or []
+    )
+    allowed_moves = dedupe_symmetric_allowed_moves(moves, allowed_moves)
 
     hash_hex = save_entry(moves, allowed_moves=allowed_moves, db=db)
 

@@ -1,4 +1,5 @@
 import json
+import logging
 import threading
 from datetime import datetime, timezone
 
@@ -6,6 +7,8 @@ from rocksdict import AccessType, Rdict
 
 from api.config import settings
 from api.zobrist import canonicalize
+
+logger = logging.getLogger(__name__)
 
 _book_db: Rdict | None = None
 _book_db_reader: Rdict | None = None
@@ -89,6 +92,68 @@ def get_book_db_reader() -> Rdict | None:
             return None
     _book_db_reader.try_catch_up_with_primary()
     return _book_db_reader
+
+
+def dedupe_symmetric_moves(parent_moves: list[str], top_moves: list[dict]) -> list[dict]:
+    """Collapse board-symmetric duplicate candidates in `top_moves` down to
+    one representative per symmetry class, keeping whichever has the most
+    visits - the storage-side counterpart of api/routers/book.py's
+    symmetric_to (which only flags a duplicate for display; this actually
+    drops it before anything is ever persisted).
+
+    The MCTS search has no symmetry awareness at all, so a position with a
+    residual symmetry routinely explores several literal cells that are
+    actually the same logical choice - confirmed empirically on the forced
+    center opening, where four genuinely symmetric replies came back with
+    bit-identical visits/avgValue/puct. That's not an independent second
+    opinion worth combining (they're reads of the literal same subtree, not
+    separate samples) - just redundant data, dropped outright rather than
+    averaged. If two duplicates in the same group report different *solved*
+    statuses, that's a genuine contradiction (the engine found conflicting
+    proof about one position), logged rather than silently resolved -
+    picking the higher-visits one is still the right fallback, just not a
+    silent one.
+
+    Preserves the relative order of whichever move survives each group.
+    """
+    best_by_child: dict[str, dict] = {}
+    order: list[str] = []
+    for move in top_moves:
+        _, child_hash, _ = canonicalize(parent_moves + [move["move"]])
+        existing = best_by_child.get(child_hash)
+        if existing is None:
+            best_by_child[child_hash] = move
+            order.append(child_hash)
+            continue
+
+        existing_status = existing.get("status", "UNSOLVED")
+        move_status = move.get("status", "UNSOLVED")
+        if existing_status != "UNSOLVED" and move_status != "UNSOLVED" and existing_status != move_status:
+            logger.warning(
+                "Symmetric duplicates for %r disagree on solved status: %r=%s vs %r=%s",
+                parent_moves, existing["move"], existing_status, move["move"], move_status,
+            )
+
+        if move.get("visits", 0) > existing.get("visits", 0):
+            best_by_child[child_hash] = move
+
+    return [best_by_child[h] for h in order]
+
+
+def dedupe_symmetric_allowed_moves(parent_moves: list[str], allowed_moves: list[str]) -> list[str]:
+    """The allowedMoves analogue of dedupe_symmetric_moves - collapses any
+    board-symmetric duplicate labels (e.g. a human having approved both of a
+    position's own two symmetric replies by hand, before the frontend drew
+    ghosts covering a move's whole symmetry orbit) down to one, keeping
+    whichever was listed first."""
+    seen: dict[str, str] = {}
+    order: list[str] = []
+    for move in allowed_moves:
+        _, child_hash, _ = canonicalize(parent_moves + [move])
+        if child_hash not in seen:
+            seen[child_hash] = move
+            order.append(child_hash)
+    return [seen[h] for h in order]
 
 
 def save_entry(

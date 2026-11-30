@@ -37,6 +37,25 @@ def test_evaluate_position_runs_engine_and_persists_result(db):
     assert entry["targetVisits"] == 100  # the requested iteration count, not just what got persisted as `result`
 
 
+def test_evaluate_position_collapses_symmetric_duplicates_from_a_real_search(db):
+    """Real-world confirmation, not a fabricated fixture: the forced center
+    opening has full 8-fold symmetry, and the engine (no symmetry awareness
+    of its own) reliably returns several literal cells with bit-identical
+    visits/avgValue/puct at even a modest visit count - see
+    kv_store.dedupe_symmetric_moves's own docstring. Persisted topMoves must
+    never contain two entries whose children are the same canonical
+    position."""
+    from api.zobrist import canonicalize
+
+    result = evaluate_position(["K10"], target_visits=50_000, db=db)
+
+    seen_child_hashes = set()
+    for m in result["topMoves"]:
+        _, child_hash, _ = canonicalize(["K10", m["move"]])
+        assert child_hash not in seen_child_hashes, f"{m['move']} is a symmetric duplicate still in topMoves"
+        seen_child_hashes.add(child_hash)
+
+
 def test_evaluate_position_unregisters_from_the_queue_when_done(db):
     from api.kv_store import get_queued_jobs
 
@@ -387,11 +406,18 @@ def test_evaluate_position_merges_own_top_moves_into_allowed_moves(db):
     engine_moves = {m["move"] for m in result["topMoves"]}
 
     from api.kv_store import get_entry
-    from api.zobrist import compute_hash
+    from api.zobrist import canonicalize
 
-    entry = get_entry(compute_hash(moves), db=db)
+    entry = get_entry(canonicalize(moves)[1], db=db)
     assert "L9" in entry["allowedMoves"]  # the ad-hoc move survives
-    assert engine_moves <= set(entry["allowedMoves"])  # every engine-found move is allowed too
+    # Every engine-found move is allowed too - either literally, or (the
+    # engine has no symmetry awareness - see kv_store.dedupe_symmetric_moves)
+    # via a board-symmetric twin of it that's already present. "L9" and one
+    # of the engine's own candidates can genuinely be the same logical reply
+    # from this fully-symmetric opening.
+    allowed_child_hashes = {canonicalize(moves + [a])[1] for a in entry["allowedMoves"]}
+    for move in engine_moves:
+        assert canonicalize(moves + [move])[1] in allowed_child_hashes
 
 
 def test_set_allowed_moves_then_evaluate_merges_engine_moves_into_updated_set(db):
@@ -407,6 +433,13 @@ def test_set_allowed_moves_then_evaluate_merges_engine_moves_into_updated_set(db
 
     response = set_allowed_moves(moves, ["L9"], db=db)  # re-set after evaluation finished
 
+    from api.zobrist import canonicalize
+
     reported_moves = {m["move"] for m in response["updatedMoves"]}
     assert "L9" in reported_moves  # the ad-hoc move is still tracked
-    assert engine_move in reported_moves  # the engine's own finding shows up too
+    # The engine's own top finding shows up too - either literally, or (this
+    # is the fully-symmetric forced opening - see
+    # kv_store.dedupe_symmetric_moves) via a board-symmetric twin already
+    # tracked as "L9".
+    reported_child_hashes = {canonicalize(moves + [m])[1] for m in reported_moves}
+    assert canonicalize(moves + [engine_move])[1] in reported_child_hashes

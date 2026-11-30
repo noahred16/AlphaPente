@@ -28,6 +28,57 @@ def _descend(start_moves, *child_moves):
     return canonical_moves
 
 
+# ─── dedupe_symmetric_moves / dedupe_symmetric_allowed_moves ─────────────────
+# "A1" and "A19" are genuine board-symmetric twins from an empty board (same
+# pair used throughout test_propagation.py/test_zobrist.py); "B2" is a
+# separate symmetry class.
+
+
+def test_dedupe_symmetric_moves_collapses_to_the_higher_visit_twin():
+    top_moves = [
+        {"move": "A1", "visits": 100, "status": "UNSOLVED"},
+        {"move": "A19", "visits": 300, "status": "UNSOLVED"},
+        {"move": "B2", "visits": 50, "status": "UNSOLVED"},
+    ]
+
+    deduped = kv_store.dedupe_symmetric_moves([], top_moves)
+
+    assert deduped == [
+        {"move": "A19", "visits": 300, "status": "UNSOLVED"},
+        {"move": "B2", "visits": 50, "status": "UNSOLVED"},
+    ]
+
+
+def test_dedupe_symmetric_moves_is_a_no_op_without_duplicates():
+    top_moves = [{"move": "A1", "visits": 10, "status": "UNSOLVED"}, {"move": "B2", "visits": 5, "status": "UNSOLVED"}]
+
+    assert kv_store.dedupe_symmetric_moves([], top_moves) == top_moves
+
+
+def test_dedupe_symmetric_moves_logs_a_disagreement_but_still_resolves_deterministically(caplog):
+    """Two duplicates of the literal same position reporting different
+    *solved* statuses is a real contradiction, not noise to silently average
+    away - it should be logged, but dedup still has to resolve to something
+    rather than crash or drop the position entirely."""
+    top_moves = [
+        {"move": "A1", "visits": 100, "status": "SOLVED_WIN"},
+        {"move": "A19", "visits": 300, "status": "SOLVED_LOSS"},
+    ]
+
+    deduped = kv_store.dedupe_symmetric_moves([], top_moves)
+
+    assert deduped == [{"move": "A19", "visits": 300, "status": "SOLVED_LOSS"}]
+    assert "disagree" in caplog.text
+
+
+def test_dedupe_symmetric_allowed_moves_keeps_the_first_seen_label():
+    assert kv_store.dedupe_symmetric_allowed_moves([], ["A1", "A19", "B2"]) == ["A1", "B2"]
+
+
+def test_dedupe_symmetric_allowed_moves_is_a_no_op_without_duplicates():
+    assert kv_store.dedupe_symmetric_allowed_moves([], ["A1", "B2"]) == ["A1", "B2"]
+
+
 def test_save_and_get_entry_roundtrip(db):
     moves = ["K10", "L9"]
     canonical_moves, _, _ = kv_store.canonicalize(moves)
