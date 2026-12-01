@@ -385,6 +385,14 @@ body.book-page #status {
   line-height: calc(1em + 4px); /* a little breathing room between wrapped lines */
 }
 
+/* Visits/MCTS (see renderMovesTable): italicized when the position's own
+   last search (bookEntry.usedNN) was the heuristic evaluator rather than
+   the NN one, so a glance down the column shows which numbers come from
+   the weaker evaluator without needing a separate column. */
+#moves-table .heuristic-result {
+  font-style: italic;
+}
+
 /* Actions (Queue/Deepen/Re-run - see renderMovesTable): its button label
    varies ("Queue" vs. a re-run visit count like "+10M") and was getting
    cramped against its neighbors - give it some breathing room. */

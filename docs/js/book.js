@@ -985,6 +985,7 @@ function renderMovesTable() {
     // itself explored (see _to_book_entry) - left blank rather than "0",
     // same spirit as MCTS's "N/A" below.
     visitsCell.textContent = m.visits ? formatCount(m.visits) : '';
+    visitsCell.classList.toggle('heuristic-result', !bookEntry.usedNN);
 
     // MCTS: avgValue is already stored from the perspective of the
     // player actually choosing among these moves - every node's own value is
@@ -1000,6 +1001,7 @@ function renderMovesTable() {
     // there's no reason to blank an already-known value just because the
     // child happens to be mid-search.
     valueCell.textContent = m.avgValue === null ? 'N/A' : m.avgValue.toFixed(3);
+    valueCell.classList.toggle('heuristic-result', !bookEntry.usedNN);
 
     // DB Val: the avgValue of the best reply found by the child's own,
     // independent search - one ply further than MCTS, so (see
