@@ -461,17 +461,57 @@ def compute_book_best_move(entry: dict, db: Rdict) -> tuple[str | None, float | 
     return best_move, (None if best_value is None else -best_value)
 
 
-def find_deepest_promising_leaf(moves: list[str], db: Rdict) -> list[str]:
+def can_deepen_entry(entry: dict, target_visits: int | None, use_nn: bool) -> bool:
+    """Would (re-)running a search at `target_visits`/`use_nn` actually
+    improve on what `entry` already has, rather than just repeating it?
+
+    Raw visit counts are only comparable within the same evaluator - an NN
+    level deliberately runs far fewer iterations than a heuristic one for
+    the same (or better) search quality (see SEARCH_LEVEL_ITERATIONS), so
+    one more NN visit isn't "more" than a heuristic one, or vice versa.
+    That makes this: an upgrade from the heuristic evaluator to the NN one
+    always counts as deepening, regardless of either side's visit count;
+    going the other way (NN requested, entry already heuristic) never does,
+    since a heuristic re-search isn't an improvement over an existing NN
+    read; and with the evaluator unchanged, it's strictly more visits than
+    the entry already has. `target_visits=None` (the caller's own "use
+    whatever DEEP defaults to" case) never counts as deepening anything -
+    there's no concrete number to compare against.
+    """
+    if target_visits is None:
+        return False
+    entry_used_nn = entry.get("usedNN", False)
+    if use_nn != entry_used_nn:
+        return use_nn  # upgrading to NN deepens; downgrading away from it doesn't
+    return target_visits > (entry.get("targetVisits") or 0)
+
+
+def find_deepest_promising_leaf(
+    moves: list[str], db: Rdict, target_visits: int | None = None, use_nn: bool = False
+) -> list[str]:
     """Walk down from `moves`, repeatedly stepping into the current
     best-known move at each position (compute_book_best_move's own ranking -
-    status first, then value), until reaching one that's never actually had
-    a real search run on it: no entry at all, or an entry with no result yet
-    (e.g. a bare stub created by add_parent_edge for a move that's only ever
-    been proven as part of some ancestor's own one-ply engine read - see
-    compute_book_solved_status's docstring on why that's enough to resolve a
-    status without the move ever being independently searched). That
-    position is the real next thing worth running a real search on. Returns
-    `moves`' own canonical form unchanged if it already needs evaluation.
+    status first, then value), until reaching either:
+
+    - a position that's never actually had a real search run on it: no
+      entry at all, or an entry with no result yet (e.g. a bare stub
+      created by add_parent_edge for a move that's only ever been proven as
+      part of some ancestor's own one-ply engine read - see
+      compute_book_solved_status's docstring on why that's enough to
+      resolve a status without the move ever being independently
+      searched); or
+    - a position closer to `moves` whose existing result the *current*
+      selection (`target_visits`/`use_nn`) would actually deepen - see
+      can_deepen_entry. Checked at every step on the way down, so the
+      shallowest deepenable position wins rather than the deepest: once the
+      NN evaluator exists, redoing a shallow, heuristic-only node with the
+      NN (or just more visits) is worth more than pushing the frontier one
+      more ply deeper on a line that's already using the best search this
+      call has to offer.
+
+    Either way, that position is the real next thing worth running a real
+    search on. Returns `moves`' own canonical form unchanged if it already
+    qualifies on either count.
 
     Re-canonicalizes at every step (see canonicalize()'s docstring on why a
     canonical prefix plus one more real move isn't itself guaranteed
@@ -479,11 +519,11 @@ def find_deepest_promising_leaf(moves: list[str], db: Rdict) -> list[str]:
 
     Used by api/tasks/book.py's depth_search to find a job's actual target
     without the caller (or the UI) needing to know the book's current shape
-    at all - just "go expand the next most promising thing past here". A
-    nice side effect: landing on a proven-but-never-independently-searched
-    stub like this is exactly how such a stub gets turned into real data,
-    the same self-healing path propagate_book_status's own callers already
-    rely on elsewhere.
+    at all - just "go expand (or improve) the next most promising thing past
+    here". A nice side effect: landing on a proven-but-never-independently-
+    searched stub like this is exactly how such a stub gets turned into real
+    data, the same self-healing path propagate_book_status's own callers
+    already rely on elsewhere.
 
     `seen` guards against a cycle that should be structurally impossible -
     propagate_book_status's own docstring notes capture counts are baked
@@ -500,6 +540,9 @@ def find_deepest_promising_leaf(moves: list[str], db: Rdict) -> list[str]:
 
         entry = get_entry(hash_hex, db=db)
         if entry is None or entry.get("result") is None:
+            return canonical_moves
+
+        if can_deepen_entry(entry, target_visits=target_visits, use_nn=use_nn):
             return canonical_moves
 
         best_move, _ = compute_book_best_move(entry, db=db)

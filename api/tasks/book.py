@@ -281,11 +281,20 @@ def depth_search(
     use_nn: bool = False,
     min_root_visits: int = 0,
 ) -> dict:
-    """Find the deepest, most-promising not-yet-searched position reachable
-    from `moves` by repeatedly following the book's own current best-known
-    move (see kv_store.find_deepest_promising_leaf), then run the exact same
+    """Find the most-promising position reachable from `moves` by repeatedly
+    following the book's own current best-known move (see
+    kv_store.find_deepest_promising_leaf), then run the exact same
     search-and-save path evaluate_position does, just against that computed
     target instead of one the caller names directly.
+
+    That target isn't always the frontier leaf: find_deepest_promising_leaf
+    stops early at the shallowest position along the way whose existing
+    result this call's own `iterations`/`use_nn` would actually deepen (see
+    kv_store.can_deepen_entry) - e.g. a node only ever searched with the
+    heuristic evaluator, now that an NN-level search is selected. Re-running
+    a shallow node with a materially better search is worth more than
+    pushing an already-well-searched line one more ply deeper, which is why
+    that check runs top-down and wins over continuing to the leaf.
 
     The registry entry (see register_queued_job) is recorded against the
     starting `moves`, not the eventual leaf - the leaf isn't known, and can
@@ -310,7 +319,7 @@ def depth_search(
     try:
         _search_semaphore.acquire()
         try:
-            leaf_moves = find_deepest_promising_leaf(moves, db=db)
+            leaf_moves = find_deepest_promising_leaf(moves, db=db, target_visits=iterations, use_nn=use_nn)
             return _search_and_save(leaf_moves, iterations, db=db, use_nn=use_nn, min_root_visits=min_root_visits)
         finally:
             _search_semaphore.release()

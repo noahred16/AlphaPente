@@ -400,6 +400,68 @@ def test_find_deepest_promising_leaf_stops_at_a_terminal_node_with_no_candidates
     assert leaf == moves
 
 
+def test_find_deepest_promising_leaf_stops_at_a_shallow_node_the_selection_can_deepen(db):
+    """With target_visits/use_nn passed, a node on the way down that the
+    *current* selection would actually improve on (see can_deepen_entry)
+    wins over continuing to the frontier - re-running a shallow,
+    heuristic-only node with the NN evaluator is worth more than pushing an
+    already-well-searched line one more ply deeper."""
+    moves = ["K10"]
+    kv_store.save_entry(
+        moves,
+        result={"solvedStatus": "UNSOLVED", "topMoves": [{"move": "L9", "status": "UNSOLVED", "avgValue": 0.5}]},
+        target_visits=100,
+        used_nn=False,
+        db=db,
+    )
+    # L9 itself has no entry yet - would normally be the frontier.
+
+    leaf = kv_store.find_deepest_promising_leaf(moves, db=db, target_visits=50_000, use_nn=True)
+
+    assert leaf == moves  # deepened in place, not descended to L9
+
+
+def test_find_deepest_promising_leaf_keeps_descending_past_a_node_the_selection_cannot_deepen(db):
+    """The flip side: a node already searched at or beyond the current
+    selection's own visits/evaluator isn't deepenable, so the traversal
+    passes through it exactly as it would with no selection at all."""
+    moves = ["K10"]
+    kv_store.save_entry(
+        moves,
+        result={"solvedStatus": "UNSOLVED", "topMoves": [{"move": "L9", "status": "UNSOLVED", "avgValue": 0.5}]},
+        target_visits=100,
+        used_nn=False,
+        db=db,
+    )
+
+    leaf = kv_store.find_deepest_promising_leaf(moves, db=db, target_visits=100, use_nn=False)
+
+    assert leaf == _descend(moves, "L9")
+
+
+# ─── can_deepen_entry: whether a selection would improve on an existing result ─
+
+
+def test_can_deepen_entry_is_false_with_no_target_visits():
+    assert kv_store.can_deepen_entry({"targetVisits": 100, "usedNN": False}, target_visits=None, use_nn=True) is False
+
+
+def test_can_deepen_entry_is_true_for_strictly_more_visits_at_the_same_evaluator():
+    entry = {"targetVisits": 100, "usedNN": False}
+    assert kv_store.can_deepen_entry(entry, target_visits=200, use_nn=False) is True
+    assert kv_store.can_deepen_entry(entry, target_visits=100, use_nn=False) is False
+
+
+def test_can_deepen_entry_is_true_for_upgrading_to_the_nn_evaluator_even_with_fewer_visits():
+    entry = {"targetVisits": 900_000_000, "usedNN": False}
+    assert kv_store.can_deepen_entry(entry, target_visits=10_000, use_nn=True) is True
+
+
+def test_can_deepen_entry_is_false_for_downgrading_away_from_the_nn_evaluator():
+    entry = {"targetVisits": 10_000, "usedNN": True}
+    assert kv_store.can_deepen_entry(entry, target_visits=900_000_000, use_nn=False) is False
+
+
 # ─── symmetry: canonical-only storage merges twins automatically ─────────────
 
 
