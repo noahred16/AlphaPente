@@ -3,10 +3,14 @@
 See GameUtils::runSearchAndReportJSON (src/GameUtils.cpp) for the JSON shape.
 """
 import json
+import os
 import subprocess
 from pathlib import Path
 
-ENGINE_DIR = Path(__file__).resolve().parent.parent / "build"
+# ENGINE_DIR env var lets docker-compose.yml point api/worker at a
+# bind-mounted, Torch-enabled host build instead of the image's own
+# NN-less one (see the api/worker services there for why).
+ENGINE_DIR = Path(os.environ.get("ENGINE_DIR", str(Path(__file__).resolve().parent.parent / "build")))
 
 
 class EngineError(RuntimeError):

@@ -10,10 +10,32 @@ services:
       - "8000:8000"
     environment:
       - REDIS_URL=redis://redis:6379/0
+      # NN search levels (-N/-v, see api/tasks/book.py's SEARCH_LEVEL_USE_NN)
+      # need a `pente` built with WITH_TORCH, which the image's own binary
+      # deliberately isn't (see Dockerfile) - so instead this bind-mounts
+      # the host's own Torch-enabled build/pente (same bind-mount-a-host-
+      # build spirit as the dashboard service below) at the *same absolute
+      # path* it lives at on the host. That's what makes this work with no
+      # further flags: PROJECT_ROOT is a compile-time constant baked into
+      # that binary pointing at this same host path, so -N's default
+      # checkpoint path (checkpoints/pente/best_model.pt, itself a symlink
+      # into training/models/runs/<run>/) resolves correctly inside the
+      # container too, without needing a second bind-mount for
+      # training/models/runs or an explicit -p override.
+      - ENGINE_DIR=/home/noah-smith/repos/AlphaPente/build
+      - LD_LIBRARY_PATH=/home/noah-smith/repos/AlphaPente/libs/libtorch/lib
     volumes:
       - book_data:/data
+      - /home/noah-smith/repos/AlphaPente:/home/noah-smith/repos/AlphaPente:ro
     depends_on:
       - redis
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
 
   worker:
     build: .
@@ -62,10 +84,21 @@ services:
       # since this only ever runs on this one machine. Adjust if that changes.
       - NUM_THREADS=6
       - ARENA_SIZE_GB=29
+      # See the identical block on the api service above for why.
+      - ENGINE_DIR=/home/noah-smith/repos/AlphaPente/build
+      - LD_LIBRARY_PATH=/home/noah-smith/repos/AlphaPente/libs/libtorch/lib
     volumes:
       - book_data:/data
+      - /home/noah-smith/repos/AlphaPente:/home/noah-smith/repos/AlphaPente:ro
     depends_on:
       - redis
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
 
   # Separate from the opening-book builder above: a read-only viewer over
   # self-play training data (training/models/runs/<run>/buffer.pt), not

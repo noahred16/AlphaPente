@@ -97,6 +97,19 @@ else
     echo "✅ libtorch installed."
 fi
 
+# `pente -N` (used by the opening-book builder's api/worker containers, see
+# docker-compose.yml) links directly against the generic libcudart.so.12
+# (via Torch's own CMake config, separate from libtorch's own bundled
+# cudart), but libtorch only ships that under a hashed filename to avoid
+# colliding with a host CUDA install - symlink the generic name to it so
+# this directory (bind-mounted into those containers) satisfies that
+# dependency on its own. No-op for the CPU-only libtorch variant, or if
+# already done.
+CUDART=$(ls "$REPO_ROOT/libs/libtorch/lib"/libcudart-*.so.12 2>/dev/null | head -1)
+if [ -n "$CUDART" ] && [ ! -e "$REPO_ROOT/libs/libtorch/lib/libcudart.so.12" ]; then
+    ln -sv "$(basename "$CUDART")" "$REPO_ROOT/libs/libtorch/lib/libcudart.so.12"
+fi
+
 # Configure and build
 cd "$REPO_ROOT"
 if [ "$LIBTORCH_CHANGED" = true ]; then
