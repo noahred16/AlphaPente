@@ -9,8 +9,31 @@ from rocksdict import Rdict
 from api.main import app
 from api.schemas.book import SearchLevel
 from api.tasks.book import SEARCH_LEVEL_ITERATIONS, depth_search, evaluate_position, set_allowed_moves
+from api.zobrist import canonicalize
 
 client = TestClient(app)
+
+# "K10","L9" isn't itself a canonical position (see api/kv_store.py's module
+# docstring) - CANONICAL_BASE is its own canonical form. Used wherever a
+# fixture writes a book_db entry directly via save_entry and then expects
+# GET to echo the exact same move labels straight back: that's only a no-op
+# round-trip through the API's inverse-symmetry translation when the query
+# position is already canonical (sym=0).
+CANONICAL_BASE, _, _ = canonicalize(["K10", "L9"])
+
+
+def _descend(start_moves, *child_moves):
+    """Build a real, canonical-at-every-step move list the same way
+    kv_store itself walks from a position to one of its children - a
+    canonical prefix plus one more real move isn't itself guaranteed
+    canonical, so this re-canonicalizes before each append rather than just
+    concatenating onto start_moves."""
+    moves = start_moves
+    for move in child_moves:
+        canonical_moves, _, _ = canonicalize(moves)
+        moves = canonical_moves + [move]
+    canonical_moves, _, _ = canonicalize(moves)
+    return canonical_moves
 
 
 class _FakeAsyncResult:
@@ -31,7 +54,9 @@ def test_post_queues_job(monkeypatch):
 
     assert response.status_code == 200
     assert response.json() == {"job_id": "fake-task-id", "jobStatus": "QUEUED"}
-    assert calls == [((["K10", "L9"],), {"target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.FAST]})]
+    # Dispatched in canonical coordinates, not the literal request moves -
+    # see api/kv_store.py's module docstring.
+    assert calls == [((CANONICAL_BASE,), {"target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.FAST]})]
 
 
 def test_post_queues_job_at_very_fast_level(monkeypatch):
@@ -41,7 +66,7 @@ def test_post_queues_job_at_very_fast_level(monkeypatch):
     response = client.post("/pente/book", json={"moves": ["K10", "L9"], "level": "VERY_FAST"})
 
     assert response.status_code == 200
-    assert calls == [((["K10", "L9"],), {"target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.VERY_FAST]})]
+    assert calls == [((CANONICAL_BASE,), {"target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.VERY_FAST]})]
 
 
 def test_post_defaults_to_medium_level(monkeypatch):
@@ -51,7 +76,7 @@ def test_post_defaults_to_medium_level(monkeypatch):
     response = client.post("/pente/book", json={"moves": ["K10", "L9"]})
 
     assert response.status_code == 200
-    assert calls == [((["K10", "L9"],), {"target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.MEDIUM]})]
+    assert calls == [((CANONICAL_BASE,), {"target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.MEDIUM]})]
 
 
 def test_post_rejects_illegal_move():
@@ -104,12 +129,13 @@ def test_get_queues_evaluation_when_position_unseen(reader_db, monkeypatch):
 
     assert response.status_code == 200
     body = response.json()
-    assert body["moves"] == ["K10", "L9"]  # so a freshly-queued position can still be built on immediately
+    assert body["moves"] == ["K10", "L9"]  # echoed back in the caller's own orientation, not canonicalized
     assert body["jobStatus"] == "QUEUED"
     assert body["totalVisits"] == 0
     assert body["bestMove"] is None
     assert body["topMoves"] == []
-    assert calls == [((["K10", "L9"],), {"target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.MEDIUM]})]
+    # Dispatched in canonical coordinates, not the literal request moves.
+    assert calls == [((CANONICAL_BASE,), {"target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.MEDIUM]})]
 
 
 def test_get_does_not_requeue_a_position_already_dispatched(reader_db, monkeypatch):
@@ -145,7 +171,7 @@ def test_get_queues_evaluation_at_the_requested_level(reader_db, monkeypatch):
     response = client.get("/pente/book", params={"moves": ["K10", "L9"], "level": "FAST"})
 
     assert response.status_code == 200
-    assert calls == [((["K10", "L9"],), {"target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.FAST]})]
+    assert calls == [((CANONICAL_BASE,), {"target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.FAST]})]
 
 
 def test_can_queue_a_followup_move_while_parent_is_still_unresolved(reader_db, monkeypatch):
@@ -167,9 +193,12 @@ def test_can_queue_a_followup_move_while_parent_is_still_unresolved(reader_db, m
     assert followup_response.status_code == 200
     assert followup_response.json()["jobStatus"] == "QUEUED"
     medium_visits = SEARCH_LEVEL_ITERATIONS[SearchLevel.MEDIUM]
+    # "K10" is itself already canonical, so the parent's dispatch is
+    # unaffected - but "K10","L9" isn't, so the follow-up dispatches in its
+    # own canonical form.
     assert calls == [
         ((["K10"],), {"target_visits": medium_visits}),  # the parent, queued by GET
-        ((followup_moves,), {"target_visits": medium_visits}),  # the follow-up, queued by POST
+        ((CANONICAL_BASE,), {"target_visits": medium_visits}),  # the follow-up, queued by POST
     ]
 
 
@@ -235,9 +264,9 @@ def test_get_returns_existing_entry_with_result(reader_db, monkeypatch):
             {"move": "G10", "visits": 786, "prior": 0.0417, "avgValue": 0.0687, "puct": 0.0729, "status": "UNSOLVED"},
         ],
     }
-    save_entry(["K10", "L9"], job_status="IDLE", result=result, db=reader_db)
+    save_entry(CANONICAL_BASE, job_status="IDLE", result=result, db=reader_db)
 
-    response = client.get("/pente/book", params={"moves": ["K10", "L9"]})
+    response = client.get("/pente/book", params={"moves": CANONICAL_BASE})
 
     assert response.status_code == 200
     body = response.json()
@@ -280,9 +309,9 @@ def test_get_surfaces_allowed_move_outside_top_moves(reader_db, monkeypatch):
             {"move": "G10", "visits": 786, "prior": 0.0417, "avgValue": 0.0687, "puct": 0.0729, "status": "UNSOLVED"},
         ],
     }
-    save_entry(["K10", "L9"], job_status="IDLE", result=result, allowed_moves=["G10", "A1"], db=reader_db)
+    save_entry(CANONICAL_BASE, job_status="IDLE", result=result, allowed_moves=["G10", "A1"], db=reader_db)
 
-    response = client.get("/pente/book", params={"moves": ["K10", "L9"]})
+    response = client.get("/pente/book", params={"moves": CANONICAL_BASE})
 
     assert response.status_code == 200
     body = response.json()
@@ -340,15 +369,15 @@ def test_get_reflects_child_expanded_state(reader_db, monkeypatch):
             {"move": "J12", "visits": 500, "prior": 0.0417, "avgValue": 0.01, "puct": 0.02, "status": "UNSOLVED"},
         ],
     }
-    save_entry(["K10", "L9"], job_status="IDLE", result=result, db=reader_db)
+    save_entry(CANONICAL_BASE, job_status="IDLE", result=result, db=reader_db)
     # G10 has its own completed search - IN_PROGRESS is fine here since it's
     # already overridden by the result being present.
-    save_entry(["K10", "L9", "G10"], job_status="IDLE", result={"totalVisits": 5}, db=reader_db)
+    save_entry(_descend(CANONICAL_BASE, "G10"), job_status="IDLE", result={"totalVisits": 5}, db=reader_db)
     # H11 is queued/running but hasn't produced a result yet.
-    save_entry(["K10", "L9", "H11"], job_status="IN_PROGRESS", db=reader_db)
+    save_entry(_descend(CANONICAL_BASE, "H11"), job_status="IN_PROGRESS", db=reader_db)
     # J12 is left untouched - only a bare add_parent_edge-style stub, never queued.
 
-    response = client.get("/pente/book", params={"moves": ["K10", "L9"]})
+    response = client.get("/pente/book", params={"moves": CANONICAL_BASE})
 
     assert response.status_code == 200
     expanded_by_move = {m["move"]: m["expanded"] for m in response.json()["topMoves"]}
@@ -375,12 +404,12 @@ def test_get_reports_child_in_progress_independent_of_a_lingering_result(reader_
             {"move": "H11", "visits": 500, "prior": 0.0417, "avgValue": 0.01, "puct": 0.02, "status": "UNSOLVED"},
         ],
     }
-    save_entry(["K10", "L9"], job_status="IDLE", result=result, db=reader_db)
+    save_entry(CANONICAL_BASE, job_status="IDLE", result=result, db=reader_db)
     # G10 is being re-run right now, but still has its old result.
-    save_entry(["K10", "L9", "G10"], job_status="IN_PROGRESS", result={"totalVisits": 5}, db=reader_db)
+    save_entry(_descend(CANONICAL_BASE, "G10"), job_status="IN_PROGRESS", result={"totalVisits": 5}, db=reader_db)
     # H11 has never been touched at all - genuinely not in progress either.
 
-    response = client.get("/pente/book", params={"moves": ["K10", "L9"]})
+    response = client.get("/pente/book", params={"moves": CANONICAL_BASE})
 
     assert response.status_code == 200
     body = response.json()
@@ -412,21 +441,20 @@ def test_get_prefers_a_childs_own_book_status_over_a_stale_engine_snapshot(reade
             {"move": "G10", "visits": 786, "prior": 0.0417, "avgValue": 0.0687, "puct": 0.0729, "status": "UNSOLVED"},
         ],
     }
-    save_entry(["K10", "L9"], job_status="IDLE", result=result, allowed_moves=["G10", "H11"], db=reader_db)
+    save_entry(CANONICAL_BASE, job_status="IDLE", result=result, allowed_moves=["G10", "H11"], db=reader_db)
     # H11 fell outside this search's own topMoves (only reachable via the
     # allowedMoves stub) but has since been deeply, independently proven.
-    save_entry(
-        ["K10", "L9", "H11"],
+    h11_hash = save_entry(
+        _descend(CANONICAL_BASE, "H11"),
         job_status="IDLE",
         result={"solvedStatus": "SOLVED_LOSS", "topMoves": []},
         db=reader_db,
     )
     from api.kv_store import propagate_book_status
-    from api.zobrist import compute_hash
 
-    propagate_book_status(compute_hash(["K10", "L9", "H11"]), db=reader_db)
+    propagate_book_status(h11_hash, db=reader_db)
 
-    response = client.get("/pente/book", params={"moves": ["K10", "L9"]})
+    response = client.get("/pente/book", params={"moves": CANONICAL_BASE})
 
     assert response.status_code == 200
     status_by_move = {m["move"]: m["status"] for m in response.json()["topMoves"]}
@@ -448,12 +476,12 @@ def test_get_reports_child_move_count(reader_db, monkeypatch):
             {"move": "H11", "visits": 500, "prior": 0.0417, "avgValue": 0.01, "puct": 0.02, "status": "UNSOLVED"},
         ],
     }
-    save_entry(["K10", "L9"], job_status="IDLE", result=result, db=reader_db)
+    save_entry(CANONICAL_BASE, job_status="IDLE", result=result, db=reader_db)
     # G10's own child has 3 moves already in its allowed list.
-    save_entry(["K10", "L9", "G10"], job_status="IDLE", allowed_moves=["A1", "A2", "A3"], db=reader_db)
+    save_entry(_descend(CANONICAL_BASE, "G10"), job_status="IDLE", allowed_moves=["A1", "A2", "A3"], db=reader_db)
     # H11 is left untouched - only a bare add_parent_edge-style stub, never queued.
 
-    response = client.get("/pente/book", params={"moves": ["K10", "L9"]})
+    response = client.get("/pente/book", params={"moves": CANONICAL_BASE})
 
     assert response.status_code == 200
     count_by_move = {m["move"]: m["childMoveCount"] for m in response.json()["topMoves"]}
@@ -475,7 +503,7 @@ def test_get_reports_child_best_move_value(reader_db, monkeypatch):
             {"move": "H11", "visits": 500, "prior": 0.0417, "avgValue": 0.01, "puct": 0.02, "status": "UNSOLVED"},
         ],
     }
-    save_entry(["K10", "L9"], job_status="IDLE", result=result, db=reader_db)
+    save_entry(CANONICAL_BASE, job_status="IDLE", result=result, db=reader_db)
     # G10's own child has its own independent search - its own bestMove
     # ("A2") is what child_best_move_value should read the avgValue of, not
     # its other, non-best candidate ("A1").
@@ -489,10 +517,10 @@ def test_get_reports_child_best_move_value(reader_db, monkeypatch):
             {"move": "A2", "visits": 400, "prior": 0.3, "avgValue": 0.42, "puct": 0.2, "status": "UNSOLVED"},
         ],
     }
-    save_entry(["K10", "L9", "G10"], job_status="IDLE", result=child_result, db=reader_db)
+    save_entry(_descend(CANONICAL_BASE, "G10"), job_status="IDLE", result=child_result, db=reader_db)
     # H11 is left untouched - never independently searched.
 
-    response = client.get("/pente/book", params={"moves": ["K10", "L9"]})
+    response = client.get("/pente/book", params={"moves": CANONICAL_BASE})
 
     assert response.status_code == 200
     value_by_move = {m["move"]: m["childBestMoveValue"] for m in response.json()["topMoves"]}
@@ -519,7 +547,7 @@ def test_get_reports_child_best_move_value_using_the_childs_own_live_pick(reader
             {"move": "G10", "visits": 786, "prior": 0.0417, "avgValue": 0.0687, "puct": 0.0729, "status": "UNSOLVED"},
         ],
     }
-    save_entry(["K10", "L9"], job_status="IDLE", result=result, db=reader_db)
+    save_entry(CANONICAL_BASE, job_status="IDLE", result=result, db=reader_db)
 
     child_result = {
         "totalVisits": 500,
@@ -531,18 +559,18 @@ def test_get_reports_child_best_move_value_using_the_childs_own_live_pick(reader
             {"move": "A2", "visits": 400, "prior": 0.3, "avgValue": 0.42, "puct": 0.2, "status": "UNSOLVED"},
         ],
     }
-    g10_hash = save_entry(["K10", "L9", "G10"], job_status="IDLE", result=child_result, db=reader_db)
+    g10_hash = save_entry(_descend(CANONICAL_BASE, "G10"), job_status="IDLE", result=child_result, db=reader_db)
     # A2's own child reveals A2 is actually much worse than its frozen
     # one-ply read (0.42) suggested - A1 is G10's real best move once this
     # propagates.
     save_entry(
-        ["K10", "L9", "G10", "A2"],
+        _descend(CANONICAL_BASE, "G10", "A2"),
         result={"solvedStatus": "UNSOLVED", "bestMove": "B3", "topMoves": [{"move": "B3", "avgValue": 0.95}]},
         db=reader_db,
     )
     propagate_book_status(g10_hash, db=reader_db)
 
-    response = client.get("/pente/book", params={"moves": ["K10", "L9"]})
+    response = client.get("/pente/book", params={"moves": CANONICAL_BASE})
 
     body = response.json()
     assert body["topMoves"][0]["childBestMoveValue"] == -0.5  # A1's live value, not A2's frozen 0.42
@@ -570,7 +598,7 @@ def test_get_reports_total_visits_and_arena_exhausted(reader_db, monkeypatch):
             {"move": "H11", "visits": 500, "prior": 0.0417, "avgValue": 0.01, "puct": 0.02, "status": "UNSOLVED"},
         ],
     }
-    save_entry(["K10", "L9"], job_status="IDLE", result=result, db=reader_db)
+    save_entry(CANONICAL_BASE, job_status="IDLE", result=result, db=reader_db)
     # G10's own child ran to completion with room to spare; H11 is untouched.
     child_result = {
         "totalVisits": 2_000_000,
@@ -580,9 +608,9 @@ def test_get_reports_total_visits_and_arena_exhausted(reader_db, monkeypatch):
         "arenaExhausted": False,
         "topMoves": [{"move": "A2", "visits": 400, "prior": 0.3, "avgValue": 0.42, "puct": 0.2, "status": "UNSOLVED"}],
     }
-    save_entry(["K10", "L9", "G10"], job_status="IDLE", result=child_result, db=reader_db)
+    save_entry(_descend(CANONICAL_BASE, "G10"), job_status="IDLE", result=child_result, db=reader_db)
 
-    response = client.get("/pente/book", params={"moves": ["K10", "L9"]})
+    response = client.get("/pente/book", params={"moves": CANONICAL_BASE})
 
     assert response.status_code == 200
     body = response.json()
@@ -609,16 +637,16 @@ def test_get_reports_target_visits_and_child_target_visits(reader_db, monkeypatc
         ],
     }
     save_entry(
-        ["K10", "L9"], job_status="IDLE", result=result, target_visits=SEARCH_LEVEL_ITERATIONS[SearchLevel.FAST],
+        CANONICAL_BASE, job_status="IDLE", result=result, target_visits=SEARCH_LEVEL_ITERATIONS[SearchLevel.FAST],
         db=reader_db,
     )
     # G10's own child was searched deeper; H11 is left untouched (never evaluated).
     save_entry(
-        ["K10", "L9", "G10"], job_status="IDLE", target_visits=SEARCH_LEVEL_ITERATIONS[SearchLevel.DEEP],
+        _descend(CANONICAL_BASE, "G10"), job_status="IDLE", target_visits=SEARCH_LEVEL_ITERATIONS[SearchLevel.DEEP],
         db=reader_db,
     )
 
-    response = client.get("/pente/book", params={"moves": ["K10", "L9"]})
+    response = client.get("/pente/book", params={"moves": CANONICAL_BASE})
 
     assert response.status_code == 200
     body = response.json()
@@ -645,9 +673,9 @@ def test_get_falls_back_to_the_engine_snapshot_when_book_best_move_was_never_com
             {"move": "G10", "visits": 786, "prior": 0.0417, "avgValue": 0.0687, "puct": 0.0729, "status": "UNSOLVED"},
         ],
     }
-    save_entry(["K10", "L9"], job_status="IDLE", result=result, db=reader_db)  # never propagated
+    save_entry(CANONICAL_BASE, job_status="IDLE", result=result, db=reader_db)  # never propagated
 
-    response = client.get("/pente/book", params={"moves": ["K10", "L9"]})
+    response = client.get("/pente/book", params={"moves": CANONICAL_BASE})
 
     body = response.json()
     assert body["bestMove"] == "G10"
@@ -672,10 +700,10 @@ def test_get_reports_the_live_best_move_once_computed(reader_db, monkeypatch):
             {"move": "H11", "visits": 500, "prior": 0.0417, "avgValue": 0.5, "puct": 0.02, "status": "UNSOLVED"},
         ],
     }
-    hash_hex = save_entry(["K10", "L9"], job_status="IDLE", result=result, db=reader_db)
+    hash_hex = save_entry(CANONICAL_BASE, job_status="IDLE", result=result, db=reader_db)
     propagate_book_status(hash_hex, db=reader_db)
 
-    response = client.get("/pente/book", params={"moves": ["K10", "L9"]})
+    response = client.get("/pente/book", params={"moves": CANONICAL_BASE})
 
     body = response.json()
     assert body["bestMove"] == "H11"  # higher avgValue than the engine's own frozen pick (G10)
@@ -712,25 +740,28 @@ def test_get_flags_symmetric_duplicates_within_top_moves(reader_db, monkeypatch)
     assert symmetric_to_by_move == {"A1": None, "A19": "A1", "B2": None}
 
 
-def test_get_translates_a_solved_twins_result_instead_of_queueing(reader_db, monkeypatch):
+def test_get_translates_a_result_into_the_querys_own_orientation(reader_db, monkeypatch):
+    """["A1", "B2"] and ["A19", "B18"] are genuine board-symmetric twins -
+    under canonical-only storage, the exact same entry (see
+    test_propagation.py), not two entries bridged by a twin lookup. Saving
+    under one orientation and querying via the other should find it
+    directly and translate its result into the query's own frame, with no
+    queueing and no special-cased "twin" step."""
     monkeypatch.setattr(evaluate_position, "delay", lambda *a, **kw: pytest.fail("shouldn't queue a job"))
 
     from api.kv_store import propagate_book_status, save_entry
-    from api.zobrist import apply_symmetry, compute_canonical_hash
+    from api.zobrist import apply_symmetry, canonicalize
 
-    # ["A1", "B2"] and ["A19", "B18"] are genuine board-symmetric twins with
-    # completely different move histories (see test_propagation.py) - only
-    # the first is ever actually evaluated here. Derive the expected
-    # translated label the same way the implementation does, rather than
-    # guessing coordinates by hand.
-    twin_moves = ["A1", "B2"]
+    # save_entry's contract requires its `result` to already be canonical
+    # (see api/kv_store.py's module docstring) - canonicalize the save-side
+    # moves up front rather than pass "A1","B2" as-is.
+    canonical_moves, _, _ = canonicalize(["A1", "B2"])
     query_moves = ["A19", "B18"]
-    candidate_move = "C3"
-    _, twin_sym = compute_canonical_hash(twin_moves)
-    _, query_sym = compute_canonical_hash(query_moves)
-    expected_move = apply_symmetry(apply_symmetry(candidate_move, twin_sym), query_sym, inverse=True)
+    candidate_move = "C3"  # already in canonical_moves' own frame
+    _, _, query_sym = canonicalize(query_moves)
+    expected_move = apply_symmetry(candidate_move, query_sym, inverse=True)
 
-    twin_result = {
+    result = {
         "totalVisits": 100,
         "solvedStatus": "SOLVED_WIN",
         "rootAvgValue": 1.0,
@@ -739,14 +770,14 @@ def test_get_translates_a_solved_twins_result_instead_of_queueing(reader_db, mon
             {"move": candidate_move, "visits": 100, "prior": 0.5, "avgValue": 1.0, "puct": None, "status": "SOLVED_WIN"},
         ],
     }
-    twin_hash = save_entry(twin_moves, job_status="IDLE", result=twin_result, db=reader_db)
-    propagate_book_status(twin_hash, db=reader_db)
+    hash_hex = save_entry(canonical_moves, job_status="IDLE", result=result, db=reader_db)
+    propagate_book_status(hash_hex, db=reader_db)
 
     response = client.get("/pente/book", params={"moves": query_moves})
 
     assert response.status_code == 200
     body = response.json()
-    assert body["solvedStatus"] == "SOLVED_WIN"  # shared via the canonical group
+    assert body["solvedStatus"] == "SOLVED_WIN"  # found directly via its canonical hash
     assert body["bestMove"] == expected_move
     assert [m["move"] for m in body["topMoves"]] == [expected_move]
 
@@ -810,17 +841,22 @@ def test_get_queue_is_empty_when_nothing_is_pending(reader_db):
 
 
 def test_put_allowed_moves_updates_and_returns_status(monkeypatch):
+    # "K10" alone is already canonical (sym 0), so the request's moves and
+    # allowedMoves pass through the router's forward/backward symmetry
+    # translation unchanged - keeps this test about the HTTP contract, not
+    # about re-deriving a particular symmetry's translated labels (see
+    # test_get_translates_a_result_into_the_querys_own_orientation for that).
     payload = {"solvedStatus": "UNSOLVED", "updatedMoves": [{"move": "L12", "isAllowed": True}]}
     calls = []
     monkeypatch.setattr(
         set_allowed_moves, "delay", lambda *a, **kw: calls.append((a, kw)) or _FakeAsyncResult(payload)
     )
 
-    response = client.put("/pente/book/allowed-moves", json={"moves": ["K10", "L9"], "allowedMoves": ["L12"]})
+    response = client.put("/pente/book/allowed-moves", json={"moves": ["K10"], "allowedMoves": ["L12"]})
 
     assert response.status_code == 200
     assert response.json() == payload
-    assert calls == [((["K10", "L9"], ["L12"]), {})]
+    assert calls == [((["K10"], ["L12"]), {})]
 
 
 def test_put_allowed_moves_rejects_illegal_move():

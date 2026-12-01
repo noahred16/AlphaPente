@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Query
 
-from api.kv_store import find_resolved_twin, get_entry, get_queued_jobs, translate_result
+from api.kv_store import get_entry, get_queued_jobs
 from api.schemas.book import (
     AllowedMovesRequest,
     AllowedMovesResponse,
@@ -16,6 +16,7 @@ from api.schemas.book import (
     SearchLevel,
     SolvedStatus,
     TopMove,
+    UpdatedMove,
 )
 from api.tasks.book import (
     SEARCH_LEVEL_ITERATIONS,
@@ -24,12 +25,12 @@ from api.tasks.book import (
     evaluate_position,
     set_allowed_moves,
 )
-from api.zobrist import compute_canonical_hash, compute_hash
+from api.zobrist import apply_symmetry, canonicalize, compute_canonical_hash
 
 router = APIRouter(prefix="/pente/book", tags=["book"])
 
 
-def _to_book_entry(entry: dict) -> BookEntry:
+def _to_book_entry(entry: dict, display_moves: list[str], sym: int) -> BookEntry:
     """Map a stored book_db entry ({moves, jobStatus, date_started, result})
     onto the API's BookEntry shape. `result` is the engine's own JSON output
     (see GameUtils::runSearchAndReportJSON) - None if no search has completed
@@ -37,13 +38,31 @@ def _to_book_entry(entry: dict) -> BookEntry:
     doesn't wait on that, though: allowedMoves (see PUT /allowed-moves) seeds
     the move list regardless, so moves you already know you want to track
     show up - and can be built on immediately via POST - without waiting for
-    a search to finish."""
+    a search to finish.
+
+    `entry` (and everything reachable from it - result, allowedMoves,
+    bookBestMove, child lookups) is always in CANONICAL coordinates - see
+    api/kv_store.py's module docstring. `display_moves` is the caller's own
+    as-played move list (echoed back verbatim, never the canonical one) and
+    `sym` is the symmetry canonicalize() used to get from it to `entry`'s
+    frame - every move label this returns to the caller is translated back
+    through its inverse via `out()` below, and `entry["moves"]` itself is
+    never used for anything the caller sees.
+    """
     result = entry.get("result")
     # None (never set via PUT /allowed-moves) means "nothing restricted yet" - allow everything.
     allowed_moves = entry.get("allowedMoves")
 
+    def out(move: str) -> str:
+        """Canonical-frame move label -> the caller's own orientation."""
+        return apply_symmetry(move, sym, inverse=True)
+
     def child_entry_for(move: str) -> dict | None:
-        return get_entry(compute_hash(entry["moves"] + [move]))
+        """`move` is in `entry`'s own (canonical) frame already - re-
+        canonicalize entry["moves"] + [move] fresh rather than assume that
+        concatenation is itself canonical (see canonicalize()'s docstring)."""
+        _, child_hash, _ = canonicalize(entry["moves"] + [move])
+        return get_entry(child_hash)
 
     def expanded_state(move: str) -> str:
         """Whether `move`'s own child position has already been searched -
@@ -130,12 +149,12 @@ def _to_book_entry(entry: dict) -> BookEntry:
         `bookSolvedStatus` uses the exact same "last mover" convention as a
         topMove's own `status` (see ParallelMCTS::backpropagate) - it's just
         potentially fresher, since it can reflect an independent deep search
-        of that exact child (or one propagated from a symmetric twin) that
-        happened after - or entirely outside - this position's own bounded
-        search. `engine_status` (this search's own one-ply read on the move,
-        or "UNSOLVED" for a move it never itself explored) is the fallback
-        when the child hasn't been touched, or hasn't resolved anything
-        beyond what this search already found on its own."""
+        of that exact child that happened after - or entirely outside -
+        this position's own bounded search. `engine_status` (this search's
+        own one-ply read on the move, or "UNSOLVED" for a move it never
+        itself explored) is the fallback when the child hasn't been
+        touched, or hasn't resolved anything beyond what this search
+        already found on its own."""
         child = child_entry_for(move)
         child_book_status = child.get("bookSolvedStatus", "UNSOLVED") if child else "UNSOLVED"
         return child_book_status if child_book_status != "UNSOLVED" else engine_status
@@ -152,13 +171,13 @@ def _to_book_entry(entry: dict) -> BookEntry:
     def symmetric_to(move: str) -> str | None:
         canonical_hash, _ = compute_canonical_hash(entry["moves"] + [move])
         if canonical_hash in seen_canonical:
-            return seen_canonical[canonical_hash]
+            return out(seen_canonical[canonical_hash])
         seen_canonical[canonical_hash] = move
         return None
 
     top_moves = [
         TopMove(
-            move=m["move"],
+            move=out(m["move"]),
             visits=m["visits"],
             prior=m["prior"],
             avgValue=m["avgValue"],
@@ -184,10 +203,10 @@ def _to_book_entry(entry: dict) -> BookEntry:
     # show (avgValue=None - the frontend renders that as "N/A"), so they're
     # visible and queueable instead of only ever affecting solved-status
     # bookkeeping.
-    known_moves = {m.move for m in top_moves}
+    known_moves = {m["move"] for m in (result["topMoves"] if result else [])}
     top_moves += [
         TopMove(
-            move=move,
+            move=out(move),
             visits=0,
             prior=0.0,
             avgValue=None,
@@ -231,7 +250,7 @@ def _to_book_entry(entry: dict) -> BookEntry:
         best_value = result["rootAvgValue"] if result else 0.0
 
     return BookEntry(
-        moves=entry["moves"],
+        moves=display_moves,
         jobStatus=entry["jobStatus"],
         totalVisits=result["totalVisits"] if result else 0,
         # bookSolvedStatus (propagated across separately-evaluated children,
@@ -240,7 +259,7 @@ def _to_book_entry(entry: dict) -> BookEntry:
         # bounded search found on its own).
         solvedStatus=entry.get("bookSolvedStatus", "UNSOLVED"),
         bestValue=best_value,
-        bestMove=best_move,
+        bestMove=out(best_move) if best_move is not None else None,
         date_started=entry["date_started"],
         topMoves=top_moves,
         targetVisits=entry.get("targetVisits"),
@@ -252,37 +271,24 @@ def _to_book_entry(entry: dict) -> BookEntry:
 def get_book_entry(moves: list[MoveStr] = Query(default=[]), level: SearchLevel = SearchLevel.MEDIUM) -> BookEntry:
     """Return move evaluation and opening book state for a position.
 
-    If this exact orientation has no result of its own, but a board-
-    symmetric twin (a rotation/reflection - see kv_store.compute_canonical_hash)
-    has already been searched, answers with that twin's result translated
-    into this orientation's coordinate frame instead of re-running a
-    redundant search. Only when no twin exists either does it queue a fresh
-    evaluation (at `level`) and return a freshly-QUEUED entry rather than
-    404ing. `level` only matters the first time a position is seen - it has
-    no effect once an entry (even a bare, unevaluated one) already exists;
-    re-running an existing position at a deeper level is POST's job.
+    `moves` can be in any orientation the caller actually played - it's
+    canonicalized here (see api/kv_store.py's module docstring) before
+    touching book_db, so a board-symmetric twin of an already-searched
+    position is served from that same canonical entry directly, with no
+    separate twin-lookup step needed: there is only ever one entry per
+    canonical position. Only when that canonical entry has no result at all
+    does this queue a fresh evaluation (at `level`) and return a
+    freshly-QUEUED entry rather than 404ing. `level` only matters the first
+    time a position is seen - it has no effect once an entry (even a bare,
+    unevaluated one) already exists; re-running an existing position at a
+    deeper level is POST's job.
     """
     try:
-        hash_hex = compute_hash(moves)
+        canonical_moves, hash_hex, sym = canonicalize(moves)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
     entry = get_entry(hash_hex)
-    if entry is None or entry.get("result") is None:
-        canonical_hash, sym = compute_canonical_hash(moves)
-        twin = find_resolved_twin(canonical_hash, exclude_hash=hash_hex)
-        if twin is not None:
-            base = entry or {}
-            return _to_book_entry(
-                {
-                    "moves": moves,
-                    "jobStatus": base.get("jobStatus", twin["jobStatus"]),
-                    "date_started": base.get("date_started", twin["date_started"]),
-                    "result": translate_result(twin["result"], twin["sym"], sym),
-                    "allowedMoves": base.get("allowedMoves"),
-                    "bookSolvedStatus": twin["bookSolvedStatus"],
-                }
-            )
 
     # Not just "entry is None": PUT /allowed-moves (and add_parent_edge)
     # create a bare entry - jobStatus "IDLE", no result - for a position
@@ -295,16 +301,16 @@ def get_book_entry(moves: list[MoveStr] = Query(default=[]), level: SearchLevel 
         entry.get("result") is None and entry.get("jobStatus") not in ("QUEUED", "IN_PROGRESS")
     )
     if needs_evaluation:
-        evaluate_position.delay(moves, target_visits=SEARCH_LEVEL_ITERATIONS[level])
+        evaluate_position.delay(canonical_moves, target_visits=SEARCH_LEVEL_ITERATIONS[level])
         entry = {
             **(entry or {}),
-            "moves": moves,
+            "moves": canonical_moves,
             "jobStatus": JobStatus.QUEUED.value,
             "date_started": (entry or {}).get("date_started") or datetime.now(timezone.utc).isoformat(),
             "result": None,
         }
 
-    return _to_book_entry(entry)
+    return _to_book_entry(entry, display_moves=moves, sym=sym)
 
 
 @router.post("", response_model=EvaluateResponse)
@@ -313,16 +319,19 @@ def queue_evaluation(body: EvaluateRequest) -> EvaluateResponse:
 
     Doesn't write to book_db itself - only the Celery worker (evaluate_position)
     owns writes to it, since RocksDB allows only one read-write handle on a
-    given path at a time; see api/kv_store.py. compute_hash still validates
-    the moves up front (a pure call, no book_db access) so illegal input
-    fails fast with a 400 instead of surfacing later as a failed task.
+    given path at a time; see api/kv_store.py. canonicalize() still validates
+    the moves up front (a pure call, no book_db access - it replays them
+    through the real engine the same way compute_hash did) so illegal input
+    fails fast with a 400 instead of surfacing later as a failed task. The
+    task itself is always dispatched with the canonical form - see
+    api/kv_store.py's module docstring.
     """
     try:
-        compute_hash(body.moves)
+        canonical_moves, _, _ = canonicalize(body.moves)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
-    task = evaluate_position.delay(body.moves, target_visits=SEARCH_LEVEL_ITERATIONS[body.level])
+    task = evaluate_position.delay(canonical_moves, target_visits=SEARCH_LEVEL_ITERATIONS[body.level])
     return EvaluateResponse(job_id=task.id, jobStatus=JobStatus.QUEUED)
 
 
@@ -339,11 +348,11 @@ def queue_depth_search(body: EvaluateRequest) -> EvaluateResponse:
     depth_search's own docstring for why.
     """
     try:
-        compute_hash(body.moves)
+        canonical_moves, _, _ = canonicalize(body.moves)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
-    task = depth_search.delay(body.moves, target_visits=SEARCH_LEVEL_ITERATIONS[body.level])
+    task = depth_search.delay(canonical_moves, target_visits=SEARCH_LEVEL_ITERATIONS[body.level])
     return EvaluateResponse(job_id=task.id, jobStatus=JobStatus.QUEUED)
 
 
@@ -368,17 +377,29 @@ def get_queue() -> QueueResponse:
 def update_allowed_moves(body: AllowedMovesRequest) -> AllowedMovesResponse:
     """Persist the allowed-move subset for a position.
 
-    Like POST, this is a write and can't touch book_db directly from this
-    process (see queue_evaluation's docstring) - it runs via a Celery task.
-    Unlike POST, it waits synchronously for that task rather than returning
-    a job_id: the response needs the task's result (solvedStatus,
-    updatedMoves), and persisting an allowed-move subset plus propagating
-    any solved-status change is fast, unlike an actual MCTS search.
+    `moves` and `allowedMoves` can both be in whatever orientation the
+    caller actually played - translated to/from canonical coordinates here,
+    the one place that boundary exists (see api/kv_store.py's module
+    docstring). Like POST, this is a write and can't touch book_db directly
+    from this process (see queue_evaluation's docstring) - it runs via a
+    Celery task. Unlike POST, it waits synchronously for that task rather
+    than returning a job_id: the response needs the task's result
+    (solvedStatus, updatedMoves), and persisting an allowed-move subset plus
+    propagating any solved-status change is fast, unlike an actual MCTS
+    search.
     """
     try:
-        compute_hash(body.moves)
+        canonical_moves, _, sym = canonicalize(body.moves)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
-    result = set_allowed_moves.delay(body.moves, body.allowedMoves).get(timeout=10)
-    return AllowedMovesResponse(**result)
+    canonical_allowed_moves = [apply_symmetry(m, sym) for m in body.allowedMoves]
+    result = set_allowed_moves.delay(canonical_moves, canonical_allowed_moves).get(timeout=10)
+
+    return AllowedMovesResponse(
+        solvedStatus=result["solvedStatus"],
+        updatedMoves=[
+            UpdatedMove(move=apply_symmetry(m["move"], sym, inverse=True), isAllowed=m["isAllowed"])
+            for m in result["updatedMoves"]
+        ],
+    )

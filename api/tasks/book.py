@@ -8,6 +8,8 @@ from api.celery_app import celery_app
 from api.engine import run_search
 from api.kv_store import (
     add_parent_edge,
+    dedupe_symmetric_allowed_moves,
+    dedupe_symmetric_moves,
     delete_position_if_orphaned,
     find_deepest_promising_leaf,
     get_book_db,
@@ -19,7 +21,7 @@ from api.kv_store import (
     unregister_queued_job,
 )
 from api.schemas.book import JobStatus, SearchLevel
-from api.zobrist import compute_hash
+from api.zobrist import canonicalize
 
 # Hardcoded per-level iteration counts - the only search-depth control
 # exposed to the UI (see EvaluateRequest.level). VERY_FAST/FAST/MEDIUM target
@@ -124,6 +126,13 @@ def _search_and_save(moves: list[str], iterations: int, db: Rdict) -> dict:
         save_entry(moves, job_status=JobStatus.FAILED.value, db=db)
         raise
 
+    # The engine itself has no symmetry awareness, so a position with a
+    # residual symmetry (the forced center opening, say) routinely explores
+    # several literal cells that are actually the same logical choice -
+    # collapse those before anything derived from result["topMoves"] gets
+    # computed or persisted. See dedupe_symmetric_moves's own docstring.
+    result["topMoves"] = dedupe_symmetric_moves(moves, result["topMoves"])
+
     # A move the engine itself found and ranked is, by definition, in
     # scope for this position's proof - union it into allowedMoves rather
     # than leaving it to require a separate manual approval. Preserves
@@ -131,9 +140,10 @@ def _search_and_save(moves: list[str], iterations: int, db: Rdict) -> dict:
     # finished, or kept from a previous search's allowedMoves) - this
     # only ever adds, it never drops a move someone already removed via a
     # later, smaller PUT.
-    existing_allowed = (get_entry(compute_hash(moves), db=db) or {}).get("allowedMoves") or []
+    _, hash_hex_before_save, _ = canonicalize(moves)
+    existing_allowed = (get_entry(hash_hex_before_save, db=db) or {}).get("allowedMoves") or []
     engine_moves = [m["move"] for m in result["topMoves"]]
-    merged_allowed = list(dict.fromkeys([*existing_allowed, *engine_moves]))
+    merged_allowed = dedupe_symmetric_allowed_moves(moves, [*existing_allowed, *engine_moves])
 
     hash_hex = save_entry(moves, job_status=JobStatus.IDLE.value, result=result, allowed_moves=merged_allowed, db=db)
 
@@ -251,8 +261,16 @@ def set_allowed_moves(moves: list[str], allowed_moves: list[str], db: Rdict | No
     still legitimately has it in its own allowedMoves.
     """
     db = db if db is not None else get_book_db()
-    hash_hex = compute_hash(moves)
-    previously_allowed = (get_entry(hash_hex, db=db) or {}).get("allowedMoves") or []
+    _, hash_hex, _ = canonicalize(moves)
+    # Deduping both sides (not just the incoming list) means a position that
+    # already has stale symmetric duplicates in its stored allowedMoves (from
+    # before this check existed) self-heals the next time it's touched here,
+    # rather than persisting forever - same self-healing spirit as the rest
+    # of this codebase's approach to schema/behavior changes.
+    previously_allowed = dedupe_symmetric_allowed_moves(
+        moves, (get_entry(hash_hex, db=db) or {}).get("allowedMoves") or []
+    )
+    allowed_moves = dedupe_symmetric_allowed_moves(moves, allowed_moves)
 
     hash_hex = save_entry(moves, allowed_moves=allowed_moves, db=db)
 
@@ -261,7 +279,8 @@ def set_allowed_moves(moves: list[str], allowed_moves: list[str], db: Rdict | No
             add_parent_edge(moves + [added_move], parent_hash=hash_hex, db=db)
     for removed_move in previously_allowed:
         if removed_move not in allowed_moves:
-            delete_position_if_orphaned(compute_hash(moves + [removed_move]), parent_hash=hash_hex, db=db)
+            _, child_hash, _ = canonicalize(moves + [removed_move])
+            delete_position_if_orphaned(child_hash, parent_hash=hash_hex, db=db)
 
     propagate_book_status(hash_hex, db=db)
     entry = get_entry(hash_hex, db=db)

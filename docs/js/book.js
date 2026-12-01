@@ -163,6 +163,80 @@ function cellAt(move) {
   return boardEl.children[cellIndex(x, y)];
 }
 
+// --- Board symmetry: recognizing when the CURRENT position has a residual
+// symmetry, so a known candidate move's other, board-symmetric cells can be
+// shown (and clicked) as the exact same choice, rather than looking like an
+// unrelated empty square - see renderBoard's ghost loop and onCellClick.
+// Pure client-side coordinate geometry over stones already loaded into
+// `game` - no hashing, no backend round-trip. The 8 transforms mirror
+// Zobrist.hpp's applySym exactly (not load-bearing here - this never
+// compares against anything the backend computes - but there's no reason
+// for "symmetry 5" to mean something different in two places in this
+// codebase).
+const SYMMETRY_COUNT = 8;
+const BOARD_MAX = BOARD_SIZE - 1;
+
+function applySym(x, y, sym) {
+  switch (sym) {
+    case 0: return { x, y };                             // identity
+    case 1: return { x: y, y: BOARD_MAX - x };            // rot90 CW
+    case 2: return { x: BOARD_MAX - x, y: BOARD_MAX - y }; // rot180
+    case 3: return { x: BOARD_MAX - y, y: x };            // rot270 CW
+    case 4: return { x: BOARD_MAX - x, y };               // mirror L<->R
+    case 5: return { x: y, y: x };                        // mirror + rot90
+    case 6: return { x, y: BOARD_MAX - y };               // mirror + rot180
+    case 7: return { x: BOARD_MAX - y, y: BOARD_MAX - x }; // mirror + rot270
+    default: throw new Error(`invalid symmetry ${sym}`);
+  }
+}
+
+function applySymToMove(move, sym) {
+  const { x, y } = parseMoveStr(move);
+  const t = applySym(x, y, sym);
+  return moveStr(t.x, t.y);
+}
+
+// Every stone currently on the board, as {move: player} (player: 1 engine
+// BLACK, 2 engine WHITE - see game.getStoneAt). Rebuilt fresh on every call
+// (cheap - at most a few dozen stones even in a long game) rather than
+// cached, so it's never at risk of going stale across undo/redo/playMove
+// without a dedicated invalidation hook.
+function currentStones() {
+  const stones = {};
+  for (let y = 0; y < BOARD_SIZE; y++) {
+    for (let x = 0; x < BOARD_SIZE; x++) {
+      const p = game.getStoneAt(x, y);
+      if (p !== 0) stones[moveStr(x, y)] = p;
+    }
+  }
+  return stones;
+}
+
+// Which of the 8 symmetries leave `stones` (cells AND colors, not just
+// occupied cells) unchanged. Identity (sym 0) always qualifies, so this
+// never returns empty: a position with no extra symmetry returns just
+// [0]; the forced center opening (one stone, dead center) returns all 8;
+// "K10,L9" returns [0, 5] (one residual mirror - see the conversation this
+// whole feature grew out of).
+function stabilizerOfBoard(stones) {
+  const moves = Object.keys(stones);
+  const stab = [];
+  for (let sym = 0; sym < SYMMETRY_COUNT; sym++) {
+    if (moves.every(move => stones[applySymToMove(move, sym)] === stones[move])) stab.push(sym);
+  }
+  return stab;
+}
+
+// Every board cell that represents the exact same logical choice as `move`
+// from the current position: `move` itself, plus every cell reached by
+// applying one of the position's own stabilizing symmetries (`stab`, from
+// stabilizerOfBoard) to it. Just [move] for a position with no residual
+// symmetry; up to 8 cells for a fully symmetric one - fewer if `move`
+// itself sits on one of the stabilizing mirror axes.
+function orbitOfMove(move, stab) {
+  return [...new Set(stab.map(sym => applySymToMove(move, sym)))];
+}
+
 // Highlights `move`'s board cell while `el` (a table row's move link or
 // Queue/Deepen/Re-run button) is hovered, so it's easy to see where a move
 // actually is without hunting for its ghost overlay number. No mouseleave
@@ -625,9 +699,22 @@ function renderBoard() {
   // (see allowedTopMoves()), not just detaches it from view. Not-yet-queued
   // moves are faint; queued/in-progress/expanded ones are shown solid but
   // still lighter than a real stone.
+  //
+  // Each move is drawn at EVERY cell in its board-symmetry orbit (see
+  // orbitOfMove), not just its one literal stored cell - book_db itself only
+  // ever stores one representative per symmetry class (api/kv_store.py's
+  // dedupe_symmetric_moves), so a position with a residual symmetry (the
+  // forced center opening, "K10 L9", ...) would otherwise show a move's
+  // ghost on only one of several cells that are actually the exact same
+  // choice, leaving its other, equally-real cells looking like unexplored
+  // empty squares. Same rank number, same styling, same tooltip on every
+  // cell in the orbit - see onCellClick for the matching click-side half of
+  // this (any of those cells plays as itself - see isKnownMove - rather
+  // than being redirected to whichever twin book_db happens to store).
   if (bookEntry) {
     const toMoveColor = displayColor(game.getCurrentPlayer()).toLowerCase();
     const moves = allowedTopMoves();
+    const stab = stabilizerOfBoard(currentStones());
     // Priors come from the engine's own heuristic policy (see
     // HeuristicEvaluator::evaluatePolicy / PenteGame::evaluateMove), but
     // every "boring" candidate move already gets a flat nonzero baseline
@@ -640,22 +727,24 @@ function renderBoard() {
     const baseline = modePrior(moves.map(m => m.prior));
     const maxPrior = Math.max(0, ...moves.map(m => m.prior));
     moves.forEach((m, i) => {
-      const { x, y } = parseMoveStr(m.move);
-      const cell = cells[cellIndex(x, y)];
-      if (cell.classList.contains('occupied')) return; // shouldn't happen, but never draw a ghost over a real stone
-      if (m.prior > baseline * 1.0001 && maxPrior > baseline) {
-        const darkness = 0.35 * (m.prior - baseline) / (maxPrior - baseline);
-        cell.style.boxShadow = `inset 0 0 0 999px rgba(0,0,0,${darkness})`;
-      }
-      const childValue = childValueForViewer(m);
-      if (childValue != null) {
-        cell.dataset.tooltip = `${m.move} - ${childValue.toFixed(3)}`;
-      }
       const expanded = moveState(m) !== 'none';
-      const ghost = document.createElement('div');
-      ghost.className = 'stone ghost ' + toMoveColor + (expanded ? ' expanded' : '');
-      ghost.textContent = String(i + 1);
-      cell.appendChild(ghost);
+      const childValue = childValueForViewer(m);
+      orbitOfMove(m.move, stab).forEach(move => {
+        const { x, y } = parseMoveStr(move);
+        const cell = cells[cellIndex(x, y)];
+        if (cell.classList.contains('occupied')) return; // shouldn't happen, but never draw a ghost over a real stone
+        if (m.prior > baseline * 1.0001 && maxPrior > baseline) {
+          const darkness = 0.35 * (m.prior - baseline) / (maxPrior - baseline);
+          cell.style.boxShadow = `inset 0 0 0 999px rgba(0,0,0,${darkness})`;
+        }
+        if (childValue != null) {
+          cell.dataset.tooltip = `${m.move} - ${childValue.toFixed(3)}`;
+        }
+        const ghost = document.createElement('div');
+        ghost.className = 'stone ghost ' + toMoveColor + (expanded ? ' expanded' : '');
+        ghost.textContent = String(i + 1);
+        cell.appendChild(ghost);
+      });
     });
   }
 }
@@ -925,20 +1014,34 @@ function playMove(move) {
   loadBookEntry();
 }
 
-// Clicking an empty cell already in allowedMoves ("the list" - see
-// allowedTopMoves()) plays it (see playMove). Clicking any other empty
-// cell - a fresh move the book has never seen, or one that was removed
-// (and so has no ghost at all - see renderBoard) - doesn't move the game
-// along; it adds that move to the position's allowed-move list instead
-// (PUT /pente/book/allowed-moves), which is the only way a move reaches
-// the table now.
+// Whether `move` is already known - either literally in allowedMoves, or
+// (see renderBoard's ghost loop) a board-symmetric twin of one under the
+// CURRENT position's own stabilizer. Only answers "is this a known choice",
+// not which literal label it's a twin of: book_db's lookup canonicalizes
+// whatever real move it's handed, regardless of which member of a
+// symmetry class that is (api/kv_store.py's module docstring) - there's no
+// reason to play a DIFFERENT cell than the one actually clicked just
+// because it happens to share a symmetry class with something already
+// known. See onCellClick, which uses this only to decide play-vs-add.
+function isKnownMove(move) {
+  const stab = stabilizerOfBoard(currentStones());
+  return allowedMoveList().some(known => orbitOfMove(known, stab).includes(move));
+}
+
+// Clicking an empty cell that's already known (directly or via symmetry -
+// see isKnownMove) plays it, literally - see playMove. Clicking any other
+// empty cell - a fresh move the book has never seen, or one that was
+// removed (and so has no ghost at all - see renderBoard) - doesn't move
+// the game along; it adds that move to the position's allowed-move list
+// instead (PUT /pente/book/allowed-moves), which is the only way a
+// genuinely new move reaches the table.
 function onCellClick(x, y) {
   if (game.isGameOver()) return;
   if (game.getStoneAt(x, y) !== 0) return;
 
   const move = moveStr(x, y);
-  if (allowedMoveList().includes(move)) {
-    playMove(move);
+  if (isKnownMove(move)) {
+    playMove(move); // the cell actually clicked, not whichever twin book_db happens to store
   } else {
     addAllowedMove(move);
   }

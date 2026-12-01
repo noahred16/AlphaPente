@@ -10,7 +10,18 @@ them through the real engine (that's the whole point of it), and an
 invalid-format label crashes it rather than raising cleanly (a real gap in
 PenteGame::makeMove/parseMove, worth hardening separately - a
 validly-formatted-but-illegal move like a repeated cell does raise
-ValueError correctly, see test_zobrist.py)."""
+ValueError correctly, see test_zobrist.py).
+
+Every entry below is keyed by its CANONICAL hash (see api/kv_store.py's
+module docstring), not the literal moves list handed to save_entry/
+add_parent_edge - and a canonical prefix plus one more real move isn't
+itself guaranteed canonical (canonicalize()'s docstring), so a test that
+hand-builds several levels of the same line can't just concatenate its own
+literal move labels the way the pre-canonical-storage version of this suite
+did. _descend() below re-canonicalizes at each step exactly the way
+kv_store itself does, so a multi-level fixture's child/grandchild entries
+land at the same keys compute_book_best_move/find_deepest_promising_leaf
+will actually look them up at."""
 import pytest
 from rocksdict import Rdict
 
@@ -22,6 +33,21 @@ def db(tmp_path):
     rdict = Rdict(str(tmp_path / "test_book.db"))
     yield rdict
     rdict.close()
+
+
+def _descend(start_moves, *child_moves):
+    """The real, canonical-at-every-step move list reached by starting at
+    start_moves and appending child_moves one at a time, re-canonicalizing
+    before each append - mirrors find_deepest_promising_leaf's own loop.
+    Returns the final position's own canonical form - what save_entry would
+    store as its "moves", and what a move chain ending there needs to equal
+    for a lookup keyed off an ancestor's topMoves to land on it."""
+    moves = start_moves
+    for move in child_moves:
+        canonical_moves, _, _ = kv_store.canonicalize(moves)
+        moves = canonical_moves + [move]
+    canonical_moves, _, _ = kv_store.canonicalize(moves)
+    return canonical_moves
 
 
 # ─── combine_child_statuses: pure negamax, no book_db involved ───────────────
@@ -228,12 +254,12 @@ def test_compute_book_best_move_prefers_a_childs_own_live_best_value_over_its_fr
     }
     hash_hex = kv_store.save_entry(moves, result=result, db=db)
     l9_hash = kv_store.save_entry(
-        moves + ["L9"],
+        _descend(moves, "L9"),
         result={"solvedStatus": "UNSOLVED", "bestMove": "M7", "topMoves": [{"move": "M7", "avgValue": 0.05}]},
         db=db,
     )
     kv_store.save_entry(
-        moves + ["L9", "M7"],
+        _descend(moves, "L9", "M7"),
         result={"solvedStatus": "UNSOLVED", "bestMove": "N6", "topMoves": [{"move": "N6", "avgValue": 0.9}]},
         db=db,
     )
@@ -320,7 +346,7 @@ def test_find_deepest_promising_leaf_descends_one_level_to_an_unexpanded_child(d
 
     leaf = kv_store.find_deepest_promising_leaf(moves, db=db)
 
-    assert leaf == ["K10", "L9"]  # the higher-value candidate - and the real next thing to search
+    assert leaf == _descend(moves, "L9")  # the higher-value candidate - and the real next thing to search
 
 
 def test_find_deepest_promising_leaf_chains_through_multiple_expanded_levels(db):
@@ -331,7 +357,7 @@ def test_find_deepest_promising_leaf_chains_through_multiple_expanded_levels(db)
         db=db,
     )
     kv_store.save_entry(
-        moves + ["L9"],
+        _descend(moves, "L9"),
         result={"solvedStatus": "UNSOLVED", "topMoves": [{"move": "M7", "status": "UNSOLVED", "avgValue": 0.5}]},
         db=db,
     )
@@ -339,7 +365,7 @@ def test_find_deepest_promising_leaf_chains_through_multiple_expanded_levels(db)
 
     leaf = kv_store.find_deepest_promising_leaf(moves, db=db)
 
-    assert leaf == ["K10", "L9", "M7"]
+    assert leaf == _descend(moves, "L9", "M7")
 
 
 def test_find_deepest_promising_leaf_lands_on_a_proven_but_never_independently_searched_stub(db):
@@ -359,7 +385,7 @@ def test_find_deepest_promising_leaf_lands_on_a_proven_but_never_independently_s
 
     leaf = kv_store.find_deepest_promising_leaf(moves, db=db)
 
-    assert leaf == ["K10", "L9"]
+    assert leaf == _descend(moves, "L9")
 
 
 def test_find_deepest_promising_leaf_stops_at_a_terminal_node_with_no_candidates(db):
@@ -374,52 +400,45 @@ def test_find_deepest_promising_leaf_stops_at_a_terminal_node_with_no_candidates
     assert leaf == moves
 
 
-# ─── symmetry: canonical grouping shares proof across orientations ───────────
+# ─── symmetry: canonical-only storage merges twins automatically ─────────────
 
 
-def test_get_group_status_finds_a_proven_twin(db):
-    # ["A1", "B2"] and ["A19", "B18"] are genuine board-symmetric twins
-    # (found empirically - see the API's git history for how) despite having
-    # completely different move histories/parents.
+def test_symmetric_positions_resolve_to_the_same_entry(db):
+    """["A1", "B2"] and ["A19", "B18"] are genuine board-symmetric twins
+    (found empirically - see test_zobrist.py) despite being completely
+    different literal move sequences. Under canonical-only storage there is
+    no separate "twin" concept to bridge between two entries - saving via
+    one move path IS saving the other; a later lookup through the other
+    name finds the exact same entry, already resolved, with no group
+    indirection involved."""
     a_hash = kv_store.save_entry(["A1", "B2"], result={"solvedStatus": "SOLVED_WIN", "topMoves": []}, db=db)
-    kv_store.propagate_book_status(a_hash, db=db)  # save_entry alone doesn't compute bookSolvedStatus
-    canonical_hash, _ = kv_store.compute_canonical_hash(["A19", "B18"])
-
-    assert kv_store.get_group_status(canonical_hash, db=db) == "SOLVED_WIN"
-
-
-def test_get_group_status_excludes_the_given_hash(db):
-    # Without exclude_hash, an entry reading its own group would just read
-    # back its own (possibly stale, being-recomputed) status - see
-    # compute_book_solved_status's use of this.
-    hash_hex = kv_store.save_entry(["A1", "B2"], result={"solvedStatus": "SOLVED_WIN", "topMoves": []}, db=db)
-    entry = kv_store.get_entry(hash_hex, db=db)
-
-    assert kv_store.get_group_status(entry["canonicalHash"], db=db, exclude_hash=hash_hex) == "UNSOLVED"
-
-
-def test_propagation_shares_proof_across_symmetric_twins_with_different_parents(db):
-    """Parent1 -> child A. Parent2 -> child B. A and B are never played from
-    the same parent, or from each other - just genuine board-symmetric twins
-    of one another. Proving A should make Parent1 LOSS as usual, but also -
-    without B ever itself being evaluated - make Parent2 LOSS too, since B
-    reads as proven via A through their shared canonical group."""
-    parent1_moves = ["A1"]
-    parent2_moves = ["A19"]
-    a_moves = ["A1", "B2"]
-    b_moves = ["A19", "B18"]
-
-    parent1_hash = kv_store.save_entry(
-        parent1_moves, result={"solvedStatus": "UNSOLVED", "topMoves": [{"move": "B2"}]}, db=db
-    )
-    parent2_hash = kv_store.save_entry(
-        parent2_moves, result={"solvedStatus": "UNSOLVED", "topMoves": [{"move": "B18"}]}, db=db
-    )
-    a_hash = kv_store.add_parent_edge(a_moves, parent_hash=parent1_hash, db=db)
-    kv_store.add_parent_edge(b_moves, parent_hash=parent2_hash, db=db)  # B stays bare - never evaluated
-
-    kv_store.save_entry(a_moves, result={"solvedStatus": "SOLVED_WIN", "topMoves": []}, db=db)
     kv_store.propagate_book_status(a_hash, db=db)
 
-    assert kv_store.get_entry(parent1_hash, db=db)["bookSolvedStatus"] == "SOLVED_LOSS"
-    assert kv_store.get_entry(parent2_hash, db=db)["bookSolvedStatus"] == "SOLVED_LOSS"
+    b_hash = kv_store.save_entry(["A19", "B18"], db=db)  # merge-update, not a new entry
+
+    assert b_hash == a_hash
+    assert kv_store.get_entry(b_hash, db=db)["bookSolvedStatus"] == "SOLVED_WIN"
+
+
+def test_propagation_reaches_a_parent_regardless_of_which_symmetric_name_was_used(db):
+    """"A1" and "A19" are genuine board-symmetric twins - the exact same
+    single-stone canonical entry (confirmed below), not two entries bridged
+    by a group lookup. Proving a child reached from the "A1" name must be
+    visible when the parent is later read back through its "A19" name too,
+    since there is only ever the one entry."""
+    parent_hash = kv_store.save_entry(
+        ["A1"], result={"solvedStatus": "UNSOLVED", "topMoves": [{"move": "B2"}]}, db=db
+    )
+    # No result given here - a pure merge-update, so it doesn't clobber the
+    # topMoves just saved above (see save_entry's docstring) - this call
+    # exists only to prove "A19" names the same entry as "A1".
+    assert kv_store.save_entry(["A19"], db=db) == parent_hash
+
+    child_moves = _descend(["A1"], "B2")  # "A1" itself isn't canonical - see _descend's docstring
+    child_hash = kv_store.add_parent_edge(child_moves, parent_hash=parent_hash, db=db)
+    kv_store.save_entry(child_moves, result={"solvedStatus": "SOLVED_WIN", "topMoves": []}, db=db)
+    kv_store.propagate_book_status(child_hash, db=db)
+
+    assert kv_store.get_entry(parent_hash, db=db)["bookSolvedStatus"] == "SOLVED_LOSS"
+    _, same_hash, _ = kv_store.canonicalize(["A19"])
+    assert kv_store.get_entry(same_hash, db=db)["bookSolvedStatus"] == "SOLVED_LOSS"

@@ -41,3 +41,34 @@ def test_apply_symmetry_roundtrips_via_its_inverse():
 def test_apply_symmetry_rejects_malformed_move():
     with pytest.raises(ValueError):
         zobrist.apply_symmetry("P0", 0)
+
+
+def test_canonicalize_matches_compute_canonical_hash_and_apply_symmetry():
+    moves = ["K10", "L9"]
+    canonical_moves, canonical_hash, sym = zobrist.canonicalize(moves)
+    expected_hash, expected_sym = zobrist.compute_canonical_hash(moves)
+    assert canonical_hash == expected_hash
+    assert sym == expected_sym
+    assert canonical_moves == [zobrist.apply_symmetry(m, sym) for m in moves]
+
+
+def test_canonicalize_is_idempotent():
+    canonical_moves, canonical_hash, _ = zobrist.canonicalize(["K10", "L9", "G10"])
+
+    again_moves, again_hash, again_sym = zobrist.canonicalize(canonical_moves)
+
+    assert again_moves == canonical_moves
+    assert again_hash == canonical_hash
+    assert again_sym == 0
+
+
+def test_canonicalize_of_symmetric_positions_yields_the_same_moves():
+    # K10/L9 and K10/L11 are genuine symmetric twins (see
+    # test_compute_canonical_hash_matches_across_symmetric_positions) - their
+    # own canonical forms should be the exact same move sequence, not just
+    # hashes that happen to match.
+    canonical_a, hash_a, _ = zobrist.canonicalize(["K10", "L9"])
+    canonical_b, hash_b, _ = zobrist.canonicalize(["K10", "L11"])
+
+    assert canonical_a == canonical_b
+    assert hash_a == hash_b

@@ -37,3 +37,33 @@ def apply_symmetry(move: str, sym: int, inverse: bool = False) -> str:
     search in a different orientation's coordinate frame. Raises ValueError
     if `move` isn't a well-formed move label."""
     return pente_native.apply_symmetry(move, sym, inverse)
+
+
+def canonicalize(moves: list[str]) -> tuple[list[str], str, int]:
+    """Re-express `moves` in its own canonical orientation.
+
+    Returns (canonical_moves, canonical_hash, sym): `moves` with every label
+    passed through apply_symmetry(sym), the resulting (symmetry-invariant)
+    position hash, and the symmetry index used to get there - the inverse of
+    which re-expresses anything in canonical coordinates (a stored result's
+    move labels, an echoed-back move list) back into `moves`' own original
+    orientation. This is the sole place book_db's key scheme is derived from
+    a caller-supplied move list - see api/kv_store.py's module docstring.
+
+    Idempotent: canonicalizing an already-canonical `moves` returns it
+    unchanged (sym=0) - compute_canonical_hash always finds the identity
+    transform already optimal once a position is in its own canonical form,
+    so re-running this on its own output is always a safe no-op, never a
+    second, different transform.
+
+    Each position in a move sequence has its OWN independent canonical
+    orientation - it is NOT inherited from a prefix's. Appending one real
+    move to an already-canonical prefix does not, in general, keep the
+    longer sequence canonical (the extra stone can shift which of the 8
+    orientations has the smallest whole-board hash) - so every caller that
+    walks move-by-move (e.g. find_deepest_promising_leaf) must re-canonicalize
+    at every step, never just concatenate onto a previously-canonical prefix.
+    """
+    canonical_hash, sym = compute_canonical_hash(moves)
+    canonical_moves = [apply_symmetry(m, sym) for m in moves]
+    return canonical_moves, canonical_hash, sym

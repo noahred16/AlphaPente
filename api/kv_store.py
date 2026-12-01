@@ -1,25 +1,60 @@
 import json
+import logging
 import threading
 from datetime import datetime, timezone
 
 from rocksdict import AccessType, Rdict
 
 from api.config import settings
-from api.zobrist import apply_symmetry, compute_canonical_hash, compute_hash
+from api.zobrist import canonicalize
+
+logger = logging.getLogger(__name__)
 
 _book_db: Rdict | None = None
 _book_db_reader: Rdict | None = None
 
 # Guards the actual book_db writes below (save_entry/add_parent_edge/
-# add_canonical_member/propagate_book_status) against lost updates when two
-# tasks run concurrently in the same worker process (e.g. --pool=threads) -
-# a plain read-modify-write (read `existing`, merge, write back) can drop
-# one side's change if two threads interleave it. Deliberately NOT guarding
+# propagate_book_status) against lost updates when two tasks run
+# concurrently in the same worker process (e.g. --pool=threads) - a plain
+# read-modify-write (read `existing`, merge, write back) can drop one side's
+# change if two threads interleave it. Deliberately NOT guarding
 # get_book_db()/get_book_db_reader()'s lazy open (a separate, accepted race)
 # - this is scoped to writes only. RLock, not Lock: these functions call
 # each other (and propagate_book_status recurses into itself) from the same
 # thread, which a plain Lock would deadlock on.
 _book_db_write_lock = threading.RLock()
+
+# book_db has exactly one key namespace below (a plain hex Zobrist hash ->
+# a position entry), plus "queue:jobs" (the queue registry, see
+# register_queued_job) in a disjoint namespace that can never collide with a
+# hash.
+#
+# Every entry is keyed by its position's CANONICAL hash, never by however it
+# was actually reached on the real board: canonicalize() (api/zobrist.py) is
+# called on the way into every function below that takes a `moves` argument,
+# and the entry's own "moves" field stores that canonicalized form, not
+# whatever orientation the caller happened to pass in. Two physically
+# different (but board-symmetric) ways of reaching "the same" position
+# always resolve to the one entry - there is no separate physical-hash layer
+# and no per-entry "which symmetry" bookkeeping to translate between twins,
+# because there is only ever one twin.
+#
+# The caller-facing orientation (whatever a human actually played on the
+# real board) only matters at the API boundary - see api/routers/book.py,
+# which canonicalizes an incoming request's moves once, translates every
+# move-bearing field of the response back through the inverse symmetry
+# before returning, and is the only layer that needs to know a `sym` value
+# exists at all. Everything below this line works purely in canonical
+# coordinates and never translates anything.
+#
+# One correctness rule this relies on throughout: a position's own canonical
+# orientation is independent of its parent's. Appending one real move to an
+# already-canonical prefix does not, in general, keep the result canonical -
+# so every place that walks from a `moves` list to one of its children
+# (add_parent_edge, delete_position_if_orphaned, compute_book_solved_status,
+# compute_book_best_move, find_deepest_promising_leaf) re-canonicalizes at
+# that step rather than just concatenating onto a prefix assumed already
+# canonical. See canonicalize()'s own docstring.
 
 
 def get_book_db() -> Rdict:
@@ -59,6 +94,68 @@ def get_book_db_reader() -> Rdict | None:
     return _book_db_reader
 
 
+def dedupe_symmetric_moves(parent_moves: list[str], top_moves: list[dict]) -> list[dict]:
+    """Collapse board-symmetric duplicate candidates in `top_moves` down to
+    one representative per symmetry class, keeping whichever has the most
+    visits - the storage-side counterpart of api/routers/book.py's
+    symmetric_to (which only flags a duplicate for display; this actually
+    drops it before anything is ever persisted).
+
+    The MCTS search has no symmetry awareness at all, so a position with a
+    residual symmetry routinely explores several literal cells that are
+    actually the same logical choice - confirmed empirically on the forced
+    center opening, where four genuinely symmetric replies came back with
+    bit-identical visits/avgValue/puct. That's not an independent second
+    opinion worth combining (they're reads of the literal same subtree, not
+    separate samples) - just redundant data, dropped outright rather than
+    averaged. If two duplicates in the same group report different *solved*
+    statuses, that's a genuine contradiction (the engine found conflicting
+    proof about one position), logged rather than silently resolved -
+    picking the higher-visits one is still the right fallback, just not a
+    silent one.
+
+    Preserves the relative order of whichever move survives each group.
+    """
+    best_by_child: dict[str, dict] = {}
+    order: list[str] = []
+    for move in top_moves:
+        _, child_hash, _ = canonicalize(parent_moves + [move["move"]])
+        existing = best_by_child.get(child_hash)
+        if existing is None:
+            best_by_child[child_hash] = move
+            order.append(child_hash)
+            continue
+
+        existing_status = existing.get("status", "UNSOLVED")
+        move_status = move.get("status", "UNSOLVED")
+        if existing_status != "UNSOLVED" and move_status != "UNSOLVED" and existing_status != move_status:
+            logger.warning(
+                "Symmetric duplicates for %r disagree on solved status: %r=%s vs %r=%s",
+                parent_moves, existing["move"], existing_status, move["move"], move_status,
+            )
+
+        if move.get("visits", 0) > existing.get("visits", 0):
+            best_by_child[child_hash] = move
+
+    return [best_by_child[h] for h in order]
+
+
+def dedupe_symmetric_allowed_moves(parent_moves: list[str], allowed_moves: list[str]) -> list[str]:
+    """The allowedMoves analogue of dedupe_symmetric_moves - collapses any
+    board-symmetric duplicate labels (e.g. a human having approved both of a
+    position's own two symmetric replies by hand, before the frontend drew
+    ghosts covering a move's whole symmetry orbit) down to one, keeping
+    whichever was listed first."""
+    seen: dict[str, str] = {}
+    order: list[str] = []
+    for move in allowed_moves:
+        _, child_hash, _ = canonicalize(parent_moves + [move])
+        if child_hash not in seen:
+            seen[child_hash] = move
+            order.append(child_hash)
+    return [seen[h] for h in order]
+
+
 def save_entry(
     moves: list[str],
     job_status: str | None = None,
@@ -68,26 +165,34 @@ def save_entry(
     db: Rdict | None = None,
 ) -> str:
     """Create or merge-update the book entry for the position reached by
-    `moves`, keyed by its Zobrist hash. Only the book_db owner (the Celery
-    worker) should call this without an explicit db - see get_book_db().
+    `moves`, keyed by its canonical hash (see canonicalize()). Only the
+    book_db owner (the Celery worker) should call this without an explicit
+    db - see get_book_db().
+
+    `moves` is canonicalized here before anything else - the stored entry's
+    own "moves" field is that canonical form, not necessarily the list
+    passed in. Every other move-bearing argument (`result`, `allowed_moves`)
+    must ALREADY be expressed in that same canonical frame by the caller
+    (see api/routers/book.py, the one place real as-played moves get
+    translated) - this function has no way to tell a canonical move label
+    from a non-canonical one, so it never tries to translate either.
 
     job_status/result/allowed_moves/target_visits left as None preserve
     whatever's already stored for that field (or a sensible default if
     there's no existing entry) rather than overwriting it - e.g. marking a
     job IN_PROGRESS doesn't erase a previous result, and vice versa.
     date_started is set once (first write for a given hash) and always
-    preserved after that. Returns the hash.
+    preserved after that. Returns the canonical hash.
     """
     db = db if db is not None else get_book_db()
     with _book_db_write_lock:
-        hash_hex = compute_hash(moves)
-        canonical_hash, sym = compute_canonical_hash(moves)
+        canonical_moves, hash_hex, _ = canonicalize(moves)
 
         existing = get_entry(hash_hex, db=db) or {}
 
         db[hash_hex] = json.dumps(
             {
-                "moves": moves,
+                "moves": canonical_moves,
                 "jobStatus": job_status if job_status is not None else existing.get("jobStatus", "IDLE"),
                 "date_started": existing.get("date_started") or datetime.now(timezone.utc).isoformat(),
                 "result": result if result is not None else existing.get("result"),
@@ -109,23 +214,10 @@ def save_entry(
                 # accidentally clobber any of them with a stale value.
                 "parentHashes": existing.get("parentHashes", []),
                 "bookSolvedStatus": existing.get("bookSolvedStatus", "UNSOLVED"),
-                # The live best move/value among this position's own
-                # currently-allowed moves (see compute_book_best_move) - None
-                # until the first propagate_book_status call for this exact
-                # entry (e.g. a pre-existing entry from before this field
-                # existed); api/routers/book.py falls back to the engine's own
-                # frozen result["bestMove"]/["rootAvgValue"] snapshot for
-                # exactly that case.
                 "bookBestMove": existing.get("bookBestMove"),
                 "bookBestValue": existing.get("bookBestValue"),
-                # Which symmetry group this exact physical orientation belongs to
-                # - see add_canonical_member/get_group_status. Recomputed every
-                # save (cheap, in-process) so it's never stale.
-                "canonicalHash": canonical_hash,
-                "sym": sym,
             }
         )
-        add_canonical_member(canonical_hash, hash_hex, db=db)
         return hash_hex
 
 
@@ -133,7 +225,9 @@ def add_parent_edge(child_moves: list[str], parent_hash: str, db: Rdict | None =
     """Record that `parent_hash` has the position reached by `child_moves` as
     a child - creating a bare entry for it first if it doesn't exist yet, so
     the edge isn't lost even if the child itself has never been evaluated.
-    Idempotent (parent_hash is only added once). Returns the child's hash."""
+    `child_moves` is whatever real move sequence reaches the child (not
+    necessarily itself canonical - save_entry canonicalizes it). Idempotent
+    (parent_hash is only added once). Returns the child's canonical hash."""
     db = db if db is not None else get_book_db()
     with _book_db_write_lock:
         child_hash = save_entry(child_moves, db=db)  # no-op merge-update if it already exists
@@ -146,51 +240,6 @@ def add_parent_edge(child_moves: list[str], parent_hash: str, db: Rdict | None =
         return child_hash
 
 
-def add_canonical_member(canonical_hash: str, physical_hash: str, db: Rdict | None = None) -> None:
-    """Record that `physical_hash` is one physical orientation belonging to
-    the symmetry group `canonical_hash` (positions that are
-    rotations/reflections of each other - see api/zobrist.py's
-    compute_canonical_hash). Idempotent. Stored under a "canon:" prefix, a
-    disjoint key namespace from physical hashes so the two never collide."""
-    db = db if db is not None else get_book_db()
-    with _book_db_write_lock:
-        key = f"canon:{canonical_hash}"
-        raw = db.get(key)
-        members = json.loads(raw) if raw is not None else []
-        if physical_hash not in members:
-            members.append(physical_hash)
-            db[key] = json.dumps(members)
-
-
-def get_canonical_members(canonical_hash: str, db: Rdict | None = None) -> list[str]:
-    """Every physical hash known to belong to symmetry group `canonical_hash`."""
-    db = db if db is not None else get_book_db_reader()
-    if db is None:
-        return []
-    raw = db.get(f"canon:{canonical_hash}")
-    return json.loads(raw) if raw is not None else []
-
-
-def remove_canonical_member(canonical_hash: str, physical_hash: str, db: Rdict | None = None) -> None:
-    """The inverse of add_canonical_member - drops `physical_hash` from its
-    symmetry group's member list, e.g. once that entry is actually deleted
-    (see delete_position_if_orphaned). A stale reference left behind here
-    wouldn't corrupt anything on its own (get_group_status/find_resolved_twin
-    already skip a member hash whose entry is missing), but there's no
-    reason to let a dead hash accumulate in the index forever."""
-    db = db if db is not None else get_book_db()
-    with _book_db_write_lock:
-        key = f"canon:{canonical_hash}"
-        raw = db.get(key)
-        members = json.loads(raw) if raw is not None else []
-        if physical_hash in members:
-            members.remove(physical_hash)
-            if members:
-                db[key] = json.dumps(members)
-            else:
-                del db[key]
-
-
 def delete_position_if_orphaned(hash_hex: str, parent_hash: str, db: Rdict | None = None) -> None:
     """Drop `parent_hash` from hash_hex's parentHashes; if that leaves it
     with no parents at all, the position is genuinely unreachable now (not a
@@ -198,10 +247,9 @@ def delete_position_if_orphaned(hash_hex: str, parent_hash: str, db: Rdict | Non
     - see add_parent_edge, the only thing that ever adds a parentHashes
     entry) - so delete it outright, recursing into its own candidate
     children first (same check, so a grandchild only dies if it too has no
-    other parent left) and dropping it from its canonical group's member
-    index. A position with other parents remaining is just detached from
-    this one, never deleted - its data may still be exactly what those other
-    parents are relying on.
+    other parent left). A position with other parents remaining is just
+    detached from this one, never deleted - its data may still be exactly
+    what those other parents are relying on.
 
     No-op if hash_hex doesn't exist (e.g. a manually-added move that was
     never itself touched - there's nothing to delete)."""
@@ -218,68 +266,10 @@ def delete_position_if_orphaned(hash_hex: str, parent_hash: str, db: Rdict | Non
             return
 
         for move in entry.get("allowedMoves") or []:
-            child_hash = compute_hash(entry["moves"] + [move])
+            _, child_hash, _ = canonicalize(entry["moves"] + [move])
             delete_position_if_orphaned(child_hash, parent_hash=hash_hex, db=db)
 
-        remove_canonical_member(entry["canonicalHash"], hash_hex, db=db)
         del db[hash_hex]
-
-
-def get_group_status(canonical_hash: str, db: Rdict, exclude_hash: str | None = None) -> str:
-    """The best-known solved status shared by every physical orientation of
-    this position (except `exclude_hash`, if given - see
-    compute_book_solved_status, which must exclude the very entry it's
-    recomputing a fresh value for, or it would just read back its own stale
-    pre-recomputation status as if it were independent confirming evidence).
-    A WIN/LOSS/DRAW proven via any one orientation's search is a fact about
-    the actual position, not an artifact of which orientation was searched
-    or which allowedMoves subset it used - so it's sound to treat it as
-    proven for every symmetric twin too, regardless of whether those twins
-    have been evaluated (or restricted) at all. UNSOLVED if no other member
-    is resolved yet, or the group has no other members."""
-    for member_hash in get_canonical_members(canonical_hash, db=db):
-        if member_hash == exclude_hash:
-            continue
-        member = get_entry(member_hash, db=db)
-        if member and member["bookSolvedStatus"] != "UNSOLVED":
-            return member["bookSolvedStatus"]
-    return "UNSOLVED"
-
-
-def find_resolved_twin(canonical_hash: str, exclude_hash: str, db: Rdict | None = None) -> dict | None:
-    """The first canonical-group member (other than `exclude_hash`) that has
-    a completed engine result of its own, or None if no symmetric twin has
-    been evaluated yet. Lets a query for a position that's never itself been
-    searched answer instead by translating a twin's result - see
-    translate_result()."""
-    db = db if db is not None else get_book_db_reader()
-    if db is None:
-        return None
-    for member_hash in get_canonical_members(canonical_hash, db=db):
-        if member_hash == exclude_hash:
-            continue
-        member = get_entry(member_hash, db=db)
-        if member and member.get("result") is not None:
-            return member
-    return None
-
-
-def translate_result(result: dict, from_sym: int, to_sym: int) -> dict:
-    """Re-express a result's move labels (bestMove and every topMoves[i].move)
-    from one orientation's coordinate frame into another's. Each move passes
-    through its shared canonical form: forward by `from_sym` to get there,
-    then the inverse of `to_sym` to get back out into the target orientation
-    - see api/zobrist.py's apply_symmetry."""
-
-    def translate_move(move: str) -> str:
-        canonical_move = apply_symmetry(move, from_sym)
-        return apply_symmetry(canonical_move, to_sym, inverse=True)
-
-    translated = dict(result)
-    if translated.get("bestMove") is not None:
-        translated["bestMove"] = translate_move(translated["bestMove"])
-    translated["topMoves"] = [{**m, "move": translate_move(m["move"])} for m in result["topMoves"]]
-    return translated
 
 
 def combine_child_statuses(child_statuses: list[str]) -> str:
@@ -308,29 +298,25 @@ def compute_book_solved_status(entry: dict, db: Rdict) -> str:
     """A node's book-level solved status, in priority order:
 
     1. Its own engine result, if that search already proved something outright.
-    2. A symmetric twin's status (get_group_status) - a rotation/reflection
-       of this exact position might already be resolved even though this
-       orientation has never itself been evaluated.
-    3. Otherwise, whatever can be concluded by combining candidate children's
+    2. Otherwise, whatever can be concluded by combining candidate children's
        freshest known statuses - each one's own independently-computed
-       book-level status (via its symmetry group, so a child that's only
-       *itself* known through a symmetric twin still counts) if it has one,
-       else this search's own one-ply engine read on it (see
-       _to_book_entry.child_status in api/routers/book.py, which already
-       does the same fallback for display, and compute_book_best_move's own
-       status_for). That fallback matters even when the child's own position
-       has never been independently touched at all (still bare, or doesn't
-       exist as its own entry yet) - this search can still have already
-       proven that exact move as part of its own internal search (a real
-       case: a search that ran long enough to fully solve several of its own
-       replies without any of them ever being expanded as their own
-       position), and skipping that would treat "never independently
-       searched" as indistinguishable from "unproven" instead. This is what
-       makes book-level status more powerful than result["solvedStatus"]
-       alone - each child was evaluated in its own separate, bounded search
-       with no way to know what any sibling's search found, so a forced
-       sequence spanning several of them can go provable here even though no
-       single search was deep enough to see it.
+       book-level status if it has one, else this search's own one-ply
+       engine read on it (see _to_book_entry.child_status in
+       api/routers/book.py, which already does the same fallback for
+       display, and compute_book_best_move's own status_for). That fallback
+       matters even when the child's own position has never been
+       independently touched at all (still bare, or doesn't exist as its own
+       entry yet) - this search can still have already proven that exact
+       move as part of its own internal search (a real case: a search that
+       ran long enough to fully solve several of its own replies without any
+       of them ever being expanded as their own position), and skipping that
+       would treat "never independently searched" as indistinguishable from
+       "unproven" instead. This is what makes book-level status more
+       powerful than result["solvedStatus"] alone - each child was evaluated
+       in its own separate, bounded search with no way to know what any
+       sibling's search found, so a forced sequence spanning several of them
+       can go provable here even though no single search was deep enough to
+       see it.
 
     Candidate children are allowedMoves directly when it's been set (an
     authoritative, human-curated list - NOT filtered against topMoves, since
@@ -345,11 +331,6 @@ def compute_book_solved_status(entry: dict, db: Rdict) -> str:
     if result and result["solvedStatus"] != "UNSOLVED":
         return result["solvedStatus"]
 
-    own_hash = compute_hash(entry["moves"])
-    twin_status = get_group_status(entry["canonicalHash"], db=db, exclude_hash=own_hash)
-    if twin_status != "UNSOLVED":
-        return twin_status
-
     allowed = entry.get("allowedMoves")
     if allowed is not None:
         candidate_moves = allowed
@@ -362,8 +343,9 @@ def compute_book_solved_status(entry: dict, db: Rdict) -> str:
 
     child_statuses = []
     for move in candidate_moves:
-        child_canonical_hash, _ = compute_canonical_hash(entry["moves"] + [move])
-        book_status = get_group_status(child_canonical_hash, db=db)
+        _, child_hash, _ = canonicalize(entry["moves"] + [move])
+        child = get_entry(child_hash, db=db)
+        book_status = child.get("bookSolvedStatus", "UNSOLVED") if child else "UNSOLVED"
         child_statuses.append(book_status if book_status != "UNSOLVED" else engine_status_by_move.get(move, "UNSOLVED"))
 
     return combine_child_statuses(child_statuses)
@@ -382,8 +364,8 @@ def compute_book_best_move(entry: dict, db: Rdict) -> tuple[str | None, float | 
     something *else* changes - see propagate_book_status), this is always
     recomputed fresh from the current allowed set and each candidate's
     freshest known status/value, the same way compute_book_solved_status is:
-    a move's own book-level status (via its canonical group, so a symmetric
-    twin's proof counts too) beats the engine's stale one-ply read on it.
+    a move's own book-level status beats the engine's stale one-ply read on
+    it.
 
     Ranks by: a proven win beats everything; among the rest, not-a-proven-
     loss beats a proven loss; ties broken by the deepest known value for that
@@ -407,20 +389,22 @@ def compute_book_best_move(entry: dict, db: Rdict) -> tuple[str | None, float | 
     engine_moves = {m["move"]: m for m in result["topMoves"]}
 
     def status_for(move: str) -> str:
-        child_canonical_hash, _ = compute_canonical_hash(entry["moves"] + [move])
-        group_status = get_group_status(child_canonical_hash, db=db)
-        if group_status != "UNSOLVED":
-            return group_status
+        _, child_hash, _ = canonicalize(entry["moves"] + [move])
+        child = get_entry(child_hash, db=db)
+        book_status = child.get("bookSolvedStatus", "UNSOLVED") if child else "UNSOLVED"
+        if book_status != "UNSOLVED":
+            return book_status
         engine_move = engine_moves.get(move)
         return engine_move.get("status", "UNSOLVED") if engine_move else "UNSOLVED"
 
     def value_for(move: str) -> float | None:
-        child = get_entry(compute_hash(entry["moves"] + [move]), db=db)
+        _, child_hash, _ = canonicalize(entry["moves"] + [move])
+        child = get_entry(child_hash, db=db)
         if child is not None and child.get("bookBestMove") is not None:
             # The child's own live best value (see this function's own
             # return statement below) is already in the perspective of
-            # whoever moved *into* the child - i.e. this position's own
-            # mover, exactly what's needed here - and, being recursive, it's
+            # whoever moved *into* the child - this position's own mover,
+            # exactly what's needed here - and, being recursive, it's
             # already informed by whatever's deepest at the child's own
             # children too, not just one ply down. No flip, no re-deriving
             # it from a frozen topMoves snapshot.
@@ -478,7 +462,11 @@ def find_deepest_promising_leaf(moves: list[str], db: Rdict) -> list[str]:
     compute_book_solved_status's docstring on why that's enough to resolve a
     status without the move ever being independently searched). That
     position is the real next thing worth running a real search on. Returns
-    `moves` itself unchanged if it already needs evaluation.
+    `moves`' own canonical form unchanged if it already needs evaluation.
+
+    Re-canonicalizes at every step (see canonicalize()'s docstring on why a
+    canonical prefix plus one more real move isn't itself guaranteed
+    canonical) rather than just concatenating to a running list.
 
     Used by api/tasks/book.py's depth_search to find a job's actual target
     without the caller (or the UI) needing to know the book's current shape
@@ -496,21 +484,20 @@ def find_deepest_promising_leaf(moves: list[str], db: Rdict) -> list[str]:
     current_moves = moves
     seen: set[str] = set()
     while True:
-        hash_hex = compute_hash(current_moves)
+        canonical_moves, hash_hex, _ = canonicalize(current_moves)
         if hash_hex in seen:
-            break
+            return canonical_moves
         seen.add(hash_hex)
 
         entry = get_entry(hash_hex, db=db)
         if entry is None or entry.get("result") is None:
-            break
+            return canonical_moves
 
         best_move, _ = compute_book_best_move(entry, db=db)
         if best_move is None:
-            break
+            return canonical_moves
 
-        current_moves = current_moves + [best_move]
-    return current_moves
+        current_moves = canonical_moves + [best_move]
 
 
 def propagate_book_status(hash_hex: str, db: Rdict | None = None) -> None:
@@ -525,17 +512,6 @@ def propagate_book_status(hash_hex: str, db: Rdict | None = None) -> None:
     capture counts (baked into the hash) never decrease and every move adds
     exactly one stone, so the position graph is provably acyclic - this
     can't loop forever.
-
-    Also walks every symmetric twin's parents (not the twins themselves -
-    get_group_status already surfaces this node's new status to them without
-    needing their own bookSolvedStatus field rewritten, and bookBestMove is
-    never borrowed across twins at all - a move label from one physical
-    orientation isn't valid in another's coordinate frame without
-    translating it, which nothing here does). Necessary because a twin can
-    be reached from a completely different parent than this node was -
-    without this, that parent would only find out about a proof borrowed
-    through its child's twin the next time something else happened to
-    trigger a recompute of it directly.
     """
     db = db if db is not None else get_book_db()
     with _book_db_write_lock:
@@ -561,14 +537,6 @@ def propagate_book_status(hash_hex: str, db: Rdict | None = None) -> None:
         for parent_hash in entry.get("parentHashes", []):
             propagate_book_status(parent_hash, db=db)
 
-        for twin_hash in get_canonical_members(entry["canonicalHash"], db=db):
-            if twin_hash == hash_hex:
-                continue
-            twin_entry = get_entry(twin_hash, db=db)
-            if twin_entry:
-                for parent_hash in twin_entry.get("parentHashes", []):
-                    propagate_book_status(parent_hash, db=db)
-
 
 def get_entry(hash_hex: str, db: Rdict | None = None) -> dict | None:
     """Look up the book entry stored for `hash_hex`, or None if nothing is
@@ -584,10 +552,9 @@ def get_entry(hash_hex: str, db: Rdict | None = None) -> dict | None:
 
 
 # Single key holding the whole evaluate_position queue registry (see
-# register_queued_job) - "queue:" is a disjoint namespace from both physical
-# position hashes (fixed-length hex Zobrist hashes - see compute_hash) and
-# "canon:"-prefixed symmetry-group keys (see add_canonical_member), so none
-# of the three can ever collide.
+# register_queued_job) - "queue:" is a disjoint namespace from position
+# hashes (fixed-length hex Zobrist hashes - see canonicalize()), so the two
+# can never collide.
 _QUEUE_REGISTRY_KEY = "queue:jobs"
 
 
@@ -601,6 +568,11 @@ def register_queued_job(
     `job_id` just needs to be unique per call (evaluate_position generates
     its own, independent of Celery's own task id, so this works whether the
     call came through Celery or - as in tests - directly).
+
+    `moves` is recorded as given (whatever orientation dispatched the job),
+    for the queue panel's own display - not re-canonicalized, since this
+    registry isn't book_db's position-keyed data and nothing here needs to
+    look it up by hash.
 
     `job_type` is "EVALUATE" (the default) or "DEPTH_SEARCH" - for the
     latter, `moves` is the position the job was launched *from*, not the one
