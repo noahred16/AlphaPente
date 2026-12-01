@@ -48,6 +48,49 @@ SEARCH_LEVEL_ITERATIONS: dict[SearchLevel, int] = {
     SearchLevel.MEDIUM: 9_000_000,  # ~2min
     SearchLevel.DEEP: 900_000_000,  # arena-bound, not time-bound
     SearchLevel.MAX: 999_000_000,  # this machine's actual ceiling - see the comment above
+    # NN levels (see SearchLevel.NN_* and SEARCH_LEVEL_USE_NN/
+    # SEARCH_LEVEL_MIN_ROOT_VISITS below): far fewer iterations than their
+    # heuristic counterparts, deliberately - the NN evaluator's own policy
+    # makes a wide, shallow search stronger than a heuristic's narrow, deep
+    # one. NN_DEEP's 200,000 happens to equal VERY_FAST's own count - that's
+    # fine, nothing here distinguishes a level by iteration count alone
+    # (see SEARCH_LEVEL_USE_NN).
+    SearchLevel.NN_VERY_FAST: 10_000,
+    SearchLevel.NN_FAST: 50_000,
+    SearchLevel.NN_MEDIUM: 100_000,
+    SearchLevel.NN_DEEP: 200_000,
+}
+
+# Which levels run the NN evaluator (-N) rather than the hand-crafted
+# heuristic one - see api/engine.py's run_search. A full dict over every
+# SearchLevel member, same convention as SEARCH_LEVEL_ITERATIONS, so a new
+# level can't silently fall back to a wrong default.
+SEARCH_LEVEL_USE_NN: dict[SearchLevel, bool] = {
+    SearchLevel.VERY_FAST: False,
+    SearchLevel.FAST: False,
+    SearchLevel.MEDIUM: False,
+    SearchLevel.DEEP: False,
+    SearchLevel.MAX: False,
+    SearchLevel.NN_VERY_FAST: True,
+    SearchLevel.NN_FAST: True,
+    SearchLevel.NN_MEDIUM: True,
+    SearchLevel.NN_DEEP: True,
+}
+
+# The root-visit floor (-v, see api/engine.py's run_search) each NN level
+# pairs with its own low iteration count, so the NN's policy gets a fair
+# look at every legal move before PUCT narrows in - 0 (disabled) for every
+# non-NN level, which runs the ordinary heuristic PUCT search unchanged.
+SEARCH_LEVEL_MIN_ROOT_VISITS: dict[SearchLevel, int] = {
+    SearchLevel.VERY_FAST: 0,
+    SearchLevel.FAST: 0,
+    SearchLevel.MEDIUM: 0,
+    SearchLevel.DEEP: 0,
+    SearchLevel.MAX: 0,
+    SearchLevel.NN_VERY_FAST: 1_000,
+    SearchLevel.NN_FAST: 5_000,
+    SearchLevel.NN_MEDIUM: 10_000,
+    SearchLevel.NN_DEEP: 20_000,
 }
 
 # The same empirical benchmarks above, as a rough wall-clock estimate rather
@@ -63,15 +106,26 @@ SEARCH_LEVEL_SECONDS: dict[SearchLevel, int | None] = {
     SearchLevel.MEDIUM: 120,
     SearchLevel.DEEP: 360,  # ~6min, a ballpark rather than a benchmark - see above
     SearchLevel.MAX: None,
+    # User-supplied estimates (NN levels are too cheap in iterations for
+    # the "time a real benchmark" approach above to apply the same way).
+    SearchLevel.NN_VERY_FAST: 30,
+    SearchLevel.NN_FAST: 60,
+    SearchLevel.NN_MEDIUM: 180,
+    SearchLevel.NN_DEEP: 360,
 }
 
 
-def estimated_seconds_for(target_visits: int) -> int | None:
+def estimated_seconds_for(target_visits: int, use_nn: bool = False) -> int | None:
     """Rough wall-clock estimate for a job dispatched at `target_visits` -
     see SEARCH_LEVEL_SECONDS. None if it matches MAX, or (shouldn't happen
-    for a job this app itself dispatched) no known level at all."""
+    for a job this app itself dispatched) no known level at all.
+
+    `use_nn` disambiguates an iteration count an NN and a non-NN level
+    happen to share (e.g. NN_DEEP and VERY_FAST both run 200,000) - see
+    SEARCH_LEVEL_USE_NN.
+    """
     for level, iterations in SEARCH_LEVEL_ITERATIONS.items():
-        if iterations == target_visits:
+        if iterations == target_visits and SEARCH_LEVEL_USE_NN[level] == use_nn:
             return SEARCH_LEVEL_SECONDS[level]
     return None
 
@@ -111,17 +165,26 @@ def _reset_queue_registry_on_startup(**kwargs) -> None:
     reset_queued_jobs(db=get_book_db())
 
 
-def _search_and_save(moves: list[str], iterations: int, db: Rdict) -> dict:
+def _search_and_save(
+    moves: list[str], iterations: int, db: Rdict, use_nn: bool = False, min_root_visits: int = 0
+) -> dict:
     """Must be called with _search_semaphore already held. Runs the actual
     MCTS search at `moves`, persists IN_PROGRESS/FAILED/the final result, and
     propagates any resulting solved-status/best-move change up the DAG - the
     common second half of both evaluate_position and depth_search, once each
     has settled on both a specific target position and its own turn to
     actually search.
+
+    `use_nn`/`min_root_visits` are the NN-level parameters (see
+    SEARCH_LEVEL_USE_NN/SEARCH_LEVEL_MIN_ROOT_VISITS) - passed straight
+    through to run_search, and `use_nn` is persisted via save_entry's
+    used_nn so the book remembers which evaluator produced this result.
     """
-    save_entry(moves, job_status=JobStatus.IN_PROGRESS.value, target_visits=iterations, db=db)
+    save_entry(
+        moves, job_status=JobStatus.IN_PROGRESS.value, target_visits=iterations, used_nn=use_nn, db=db
+    )
     try:
-        result = run_search(moves, iterations)
+        result = run_search(moves, iterations, use_nn=use_nn, min_root_visits=min_root_visits)
     except Exception:
         save_entry(moves, job_status=JobStatus.FAILED.value, db=db)
         raise
@@ -158,7 +221,13 @@ def _search_and_save(moves: list[str], iterations: int, db: Rdict) -> dict:
 
 
 @celery_app.task(name="book.evaluate")
-def evaluate_position(moves: list[str], target_visits: int | None = None, db: Rdict | None = None) -> dict:
+def evaluate_position(
+    moves: list[str],
+    target_visits: int | None = None,
+    db: Rdict | None = None,
+    use_nn: bool = False,
+    min_root_visits: int = 0,
+) -> dict:
     """Run MCTS evaluation on a position and persist the result in book_db.
     Only one evaluate_position actually searches at a time - see
     _search_semaphore above - regardless of how many are dispatched
@@ -193,11 +262,11 @@ def evaluate_position(moves: list[str], target_visits: int | None = None, db: Rd
     # be unique per call, so a fresh uuid (not Celery's own task id) works
     # whether this came through Celery or - as in tests - a direct call.
     job_id = uuid.uuid4().hex
-    register_queued_job(job_id, moves, iterations, db=db)
+    register_queued_job(job_id, moves, iterations, db=db, used_nn=use_nn)
     try:
         _search_semaphore.acquire()
         try:
-            return _search_and_save(moves, iterations, db=db)
+            return _search_and_save(moves, iterations, db=db, use_nn=use_nn, min_root_visits=min_root_visits)
         finally:
             _search_semaphore.release()
     finally:
@@ -205,7 +274,13 @@ def evaluate_position(moves: list[str], target_visits: int | None = None, db: Rd
 
 
 @celery_app.task(name="book.depth_search")
-def depth_search(moves: list[str], target_visits: int | None = None, db: Rdict | None = None) -> dict:
+def depth_search(
+    moves: list[str],
+    target_visits: int | None = None,
+    db: Rdict | None = None,
+    use_nn: bool = False,
+    min_root_visits: int = 0,
+) -> dict:
     """Find the deepest, most-promising not-yet-searched position reachable
     from `moves` by repeatedly following the book's own current best-known
     move (see kv_store.find_deepest_promising_leaf), then run the exact same
@@ -231,12 +306,12 @@ def depth_search(moves: list[str], target_visits: int | None = None, db: Rdict |
     iterations = target_visits or SEARCH_LEVEL_ITERATIONS[SearchLevel.DEEP]
 
     job_id = uuid.uuid4().hex
-    register_queued_job(job_id, moves, iterations, db=db, job_type="DEPTH_SEARCH")
+    register_queued_job(job_id, moves, iterations, db=db, job_type="DEPTH_SEARCH", used_nn=use_nn)
     try:
         _search_semaphore.acquire()
         try:
             leaf_moves = find_deepest_promising_leaf(moves, db=db)
-            return _search_and_save(leaf_moves, iterations, db=db)
+            return _search_and_save(leaf_moves, iterations, db=db, use_nn=use_nn, min_root_visits=min_root_visits)
         finally:
             _search_semaphore.release()
     finally:

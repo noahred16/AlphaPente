@@ -32,6 +32,16 @@ class SearchLevel(str, Enum):
     MEDIUM = "MEDIUM"
     DEEP = "DEEP"
     MAX = "MAX"
+    # NN_* levels run the engine's NN evaluator (-N) instead of the hand-
+    # crafted heuristic, with a root-visit floor (-v, see
+    # api/engine.py's run_search) forcing every legal move to get a fair
+    # look before PUCT narrows in - so these are stronger results despite
+    # far lower iteration counts than their heuristic counterparts (see
+    # api/tasks/book.py's SEARCH_LEVEL_ITERATIONS/SEARCH_LEVEL_USE_NN).
+    NN_VERY_FAST = "NN_VERY_FAST"
+    NN_FAST = "NN_FAST"
+    NN_MEDIUM = "NN_MEDIUM"
+    NN_DEEP = "NN_DEEP"
 
 
 class SolvedStatus(str, Enum):
@@ -109,6 +119,13 @@ class TopMove(BaseModel):
     # (see docs/js/book.js's rerunLabel) has nothing new to find, especially
     # if book_db is ever moved to a machine with more RAM than this one.
     childArenaExhausted: bool | None = None
+    # Whether `move`'s own child's last evaluation ran with the NN evaluator
+    # (see BookEntry.usedNN) - None if it's never been evaluated. Needed
+    # alongside childTargetVisits to tell apart an NN run from a heuristic
+    # run that happens to share the same iteration count (e.g. NN Deep and
+    # Very Fast both run 200,000 iterations) - see
+    # api/tasks/book.py's SEARCH_LEVEL_USE_NN.
+    childUsedNN: bool | None = None
 
 
 class BookEntry(BaseModel):
@@ -136,6 +153,12 @@ class BookEntry(BaseModel):
     # thing worth checking before assuming a same-level re-run has nothing
     # new to find.
     arenaExhausted: bool | None = None
+    # Whether this position's own last search ran with the NN evaluator
+    # rather than the heuristic one - see SearchLevel's NN_* members and
+    # api/tasks/book.py's SEARCH_LEVEL_USE_NN. False (not None) for a
+    # position that's never been evaluated, or predates this field -
+    # "never run with NN" is the correct read either way.
+    usedNN: bool = False
 
 
 class QueuedJob(BaseModel):
@@ -162,6 +185,8 @@ class QueuedJob(BaseModel):
     # differently in the queue panel instead of implying `moves` itself is
     # what's about to be searched.
     jobType: Literal["EVALUATE", "DEPTH_SEARCH"] = "EVALUATE"
+    # Whether this job will run with the NN evaluator - see BookEntry.usedNN.
+    usedNN: bool = False
 
 
 class QueueResponse(BaseModel):

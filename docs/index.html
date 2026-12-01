@@ -16,11 +16,19 @@
   <button id="refresh" title="Refresh">↻</button>
   <button id="star-btn" title="Save this position">☆</button>
   <select id="level" title="Search level for newly-queued evaluations">
-    <option value="VERY_FAST">Very Fast</option>
-    <option value="FAST">Fast</option>
-    <option value="MEDIUM" selected>Medium</option>
-    <option value="DEEP">Deep</option>
-    <option value="MAX">Max</option>
+    <optgroup label="Heuristic">
+      <option value="VERY_FAST">Very Fast</option>
+      <option value="FAST">Fast</option>
+      <option value="MEDIUM" selected>Medium</option>
+      <option value="DEEP">Deep</option>
+      <option value="MAX">Max</option>
+    </optgroup>
+    <optgroup label="Neural Net">
+      <option value="NN_VERY_FAST">NN Very Fast</option>
+      <option value="NN_FAST">NN Fast</option>
+      <option value="NN_MEDIUM">NN Medium</option>
+      <option value="NN_DEEP">NN Deep</option>
+    </optgroup>
   </select>
   <button id="depth-search-btn" title="Queue a job that finds and expands the deepest, most-promising not-yet-searched position down the current best line from here - click again to queue another, one level further">Depth Search</button>
   <span id="queue-count" title="Evaluation jobs dispatched but not yet finished" hidden></span>

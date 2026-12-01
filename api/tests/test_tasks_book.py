@@ -37,6 +37,32 @@ def test_evaluate_position_runs_engine_and_persists_result(db):
     assert entry["targetVisits"] == 100  # the requested iteration count, not just what got persisted as `result`
 
 
+def test_evaluate_position_persists_used_nn(db):
+    # use_nn=True (an NN_* level) should be remembered on the entry - see
+    # api/schemas/book.py's BookEntry.usedNN - so the frontend can tell an
+    # NN result apart from a heuristic one that happened to run the same
+    # iteration count (e.g. NN_DEEP and VERY_FAST both run 200,000).
+    evaluate_position(["K10", "L9"], target_visits=100, use_nn=True, min_root_visits=10, db=db)
+
+    from api.kv_store import get_entry
+    from api.zobrist import canonicalize
+
+    _, hash_hex, _ = canonicalize(["K10", "L9"])
+    entry = get_entry(hash_hex, db=db)
+    assert entry["usedNN"] is True
+
+
+def test_evaluate_position_defaults_to_not_used_nn(db):
+    evaluate_position(["K10", "L9"], target_visits=100, db=db)
+
+    from api.kv_store import get_entry
+    from api.zobrist import canonicalize
+
+    _, hash_hex, _ = canonicalize(["K10", "L9"])
+    entry = get_entry(hash_hex, db=db)
+    assert entry["usedNN"] is False
+
+
 def test_evaluate_position_collapses_symmetric_duplicates_from_a_real_search(db):
     """Real-world confirmation, not a fabricated fixture: the forced center
     opening has full 8-fold symmetry, and the engine (no symmetry awareness

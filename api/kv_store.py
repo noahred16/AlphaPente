@@ -162,6 +162,7 @@ def save_entry(
     result: dict | None = None,
     allowed_moves: list[str] | None = None,
     target_visits: int | None = None,
+    used_nn: bool | None = None,
     db: Rdict | None = None,
 ) -> str:
     """Create or merge-update the book entry for the position reached by
@@ -177,12 +178,12 @@ def save_entry(
     translated) - this function has no way to tell a canonical move label
     from a non-canonical one, so it never tries to translate either.
 
-    job_status/result/allowed_moves/target_visits left as None preserve
-    whatever's already stored for that field (or a sensible default if
-    there's no existing entry) rather than overwriting it - e.g. marking a
-    job IN_PROGRESS doesn't erase a previous result, and vice versa.
-    date_started is set once (first write for a given hash) and always
-    preserved after that. Returns the canonical hash.
+    job_status/result/allowed_moves/target_visits/used_nn left as None
+    preserve whatever's already stored for that field (or a sensible
+    default if there's no existing entry) rather than overwriting it - e.g.
+    marking a job IN_PROGRESS doesn't erase a previous result, and vice
+    versa. date_started is set once (first write for a given hash) and
+    always preserved after that. Returns the canonical hash.
     """
     db = db if db is not None else get_book_db()
     with _book_db_write_lock:
@@ -204,6 +205,14 @@ def save_entry(
                 # which level (Fast/Medium/Deep) a position was last searched
                 # at, and offer re-running it deeper.
                 "targetVisits": target_visits if target_visits is not None else existing.get("targetVisits"),
+                # Whether that evaluation ran with the NN evaluator rather
+                # than the heuristic one (see api/schemas/book.py's
+                # SearchLevel.NN_* and BookEntry.usedNN) - needed alongside
+                # targetVisits since an NN level and a heuristic level can
+                # share the same iteration count (e.g. NN Deep and Very
+                # Fast both run 200,000) and so aren't distinguishable by
+                # targetVisits alone.
+                "usedNN": used_nn if used_nn is not None else existing.get("usedNN", False),
                 # Graph bookkeeping for solved-status/best-move propagation -
                 # see propagate_book_status(). None of these four are settable
                 # via save_entry itself: parentHashes only ever grows through
@@ -559,7 +568,12 @@ _QUEUE_REGISTRY_KEY = "queue:jobs"
 
 
 def register_queued_job(
-    job_id: str, moves: list[str], target_visits: int, db: Rdict | None = None, job_type: str = "EVALUATE"
+    job_id: str,
+    moves: list[str],
+    target_visits: int,
+    db: Rdict | None = None,
+    job_type: str = "EVALUATE",
+    used_nn: bool = False,
 ) -> None:
     """Record an evaluate_position (or depth_search) call as pending, from
     the moment it's dispatched - before it even acquires api/tasks/book.py's
@@ -594,6 +608,7 @@ def register_queued_job(
             "targetVisits": target_visits,
             "queuedAt": datetime.now(timezone.utc).isoformat(),
             "jobType": job_type,
+            "usedNN": used_nn,
         }
         db[_QUEUE_REGISTRY_KEY] = json.dumps(registry)
 

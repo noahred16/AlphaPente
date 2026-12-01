@@ -20,6 +20,8 @@ from api.schemas.book import (
 )
 from api.tasks.book import (
     SEARCH_LEVEL_ITERATIONS,
+    SEARCH_LEVEL_MIN_ROOT_VISITS,
+    SEARCH_LEVEL_USE_NN,
     depth_search,
     estimated_seconds_for,
     evaluate_position,
@@ -116,6 +118,12 @@ def _to_book_entry(entry: dict, display_moves: list[str], sym: int) -> BookEntry
         result = child.get("result") if child else None
         return result.get("arenaExhausted") if result else None
 
+    def child_used_nn(move: str) -> bool | None:
+        """Whether `move`'s own last evaluation ran with the NN evaluator -
+        see TopMove.childUsedNN. None if it's never been evaluated."""
+        child = child_entry_for(move)
+        return child.get("usedNN", False) if child else None
+
     def child_best_move_value(move: str) -> float | None:
         """The avgValue of `move`'s own child's best reply, per its own
         independent search - see TopMove.childBestMoveValue. Prefers the
@@ -192,6 +200,7 @@ def _to_book_entry(entry: dict, display_moves: list[str], sym: int) -> BookEntry
             childBestMoveValue=child_best_move_value(m["move"]),
             childTotalVisits=child_total_visits(m["move"]),
             childArenaExhausted=child_arena_exhausted(m["move"]),
+            childUsedNN=child_used_nn(m["move"]),
         )
         for m in (result["topMoves"] if result else [])
     ]
@@ -221,6 +230,7 @@ def _to_book_entry(entry: dict, display_moves: list[str], sym: int) -> BookEntry
             childBestMoveValue=child_best_move_value(move),
             childTotalVisits=child_total_visits(move),
             childArenaExhausted=child_arena_exhausted(move),
+            childUsedNN=child_used_nn(move),
         )
         for move in (allowed_moves or [])
         if move not in known_moves
@@ -264,6 +274,7 @@ def _to_book_entry(entry: dict, display_moves: list[str], sym: int) -> BookEntry
         topMoves=top_moves,
         targetVisits=entry.get("targetVisits"),
         arenaExhausted=result.get("arenaExhausted") if result else None,
+        usedNN=entry.get("usedNN", False),
     )
 
 
@@ -301,7 +312,12 @@ def get_book_entry(moves: list[MoveStr] = Query(default=[]), level: SearchLevel 
         entry.get("result") is None and entry.get("jobStatus") not in ("QUEUED", "IN_PROGRESS")
     )
     if needs_evaluation:
-        evaluate_position.delay(canonical_moves, target_visits=SEARCH_LEVEL_ITERATIONS[level])
+        evaluate_position.delay(
+            canonical_moves,
+            target_visits=SEARCH_LEVEL_ITERATIONS[level],
+            use_nn=SEARCH_LEVEL_USE_NN[level],
+            min_root_visits=SEARCH_LEVEL_MIN_ROOT_VISITS[level],
+        )
         entry = {
             **(entry or {}),
             "moves": canonical_moves,
@@ -331,7 +347,12 @@ def queue_evaluation(body: EvaluateRequest) -> EvaluateResponse:
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
-    task = evaluate_position.delay(canonical_moves, target_visits=SEARCH_LEVEL_ITERATIONS[body.level])
+    task = evaluate_position.delay(
+        canonical_moves,
+        target_visits=SEARCH_LEVEL_ITERATIONS[body.level],
+        use_nn=SEARCH_LEVEL_USE_NN[body.level],
+        min_root_visits=SEARCH_LEVEL_MIN_ROOT_VISITS[body.level],
+    )
     return EvaluateResponse(job_id=task.id, jobStatus=JobStatus.QUEUED)
 
 
@@ -352,7 +373,12 @@ def queue_depth_search(body: EvaluateRequest) -> EvaluateResponse:
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
-    task = depth_search.delay(canonical_moves, target_visits=SEARCH_LEVEL_ITERATIONS[body.level])
+    task = depth_search.delay(
+        canonical_moves,
+        target_visits=SEARCH_LEVEL_ITERATIONS[body.level],
+        use_nn=SEARCH_LEVEL_USE_NN[body.level],
+        min_root_visits=SEARCH_LEVEL_MIN_ROOT_VISITS[body.level],
+    )
     return EvaluateResponse(job_id=task.id, jobStatus=JobStatus.QUEUED)
 
 
@@ -368,7 +394,8 @@ def get_queue() -> QueueResponse:
     fetches it for its own separate queue panel rather than on every poll.
     """
     jobs = [
-        QueuedJob(**job, estimatedSeconds=estimated_seconds_for(job["targetVisits"])) for job in get_queued_jobs()
+        QueuedJob(**job, estimatedSeconds=estimated_seconds_for(job["targetVisits"], job.get("usedNN", False)))
+        for job in get_queued_jobs()
     ]
     return QueueResponse(count=len(jobs), jobs=jobs)
 

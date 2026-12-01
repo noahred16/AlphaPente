@@ -27,6 +27,31 @@ const SEARCH_LEVEL_ITERATIONS = {
   MEDIUM: 9_000_000,
   DEEP: 900_000_000,
   MAX: 999_000_000,
+  // NN levels run the NN evaluator at far fewer iterations than their
+  // heuristic counterparts (the NN's own policy makes a wide, shallow
+  // search stronger than a heuristic's narrow, deep one) - NN_DEEP's
+  // 200,000 happens to equal VERY_FAST's own count, which is why every
+  // lookup below also checks SEARCH_LEVEL_USE_NN, never iterations alone.
+  NN_VERY_FAST: 10_000,
+  NN_FAST: 50_000,
+  NN_MEDIUM: 100_000,
+  NN_DEEP: 200_000,
+};
+
+// Mirrors api/tasks/book.py's SEARCH_LEVEL_USE_NN exactly - which levels run
+// with the NN evaluator rather than the heuristic one. See
+// levelLabel/isDeeper/isSameLevel below for why this, not iteration count
+// alone, is what actually disambiguates a level.
+const SEARCH_LEVEL_USE_NN = {
+  VERY_FAST: false,
+  FAST: false,
+  MEDIUM: false,
+  DEEP: false,
+  MAX: false,
+  NN_VERY_FAST: true,
+  NN_FAST: true,
+  NN_MEDIUM: true,
+  NN_DEEP: true,
 };
 
 let Module, game;
@@ -91,32 +116,56 @@ function currentLevel() {
 
 // Reverse-lookup a stored targetVisits back into its level name for display -
 // null for a position that's never been evaluated, or (in principle, for
-// data predating this feature) a targetVisits that doesn't match any level.
-function levelLabel(targetVisits) {
-  return Object.keys(SEARCH_LEVEL_ITERATIONS).find(level => SEARCH_LEVEL_ITERATIONS[level] === targetVisits) || null;
+// data predating this feature) a targetVisits/usedNN combination that
+// doesn't match any level. `usedNN` is required, not optional: NN_DEEP and
+// VERY_FAST both run 200,000 iterations, so iteration count alone can't
+// tell them apart - see SEARCH_LEVEL_USE_NN.
+function levelLabel(targetVisits, usedNN) {
+  return (
+    Object.keys(SEARCH_LEVEL_ITERATIONS).find(
+      level => SEARCH_LEVEL_ITERATIONS[level] === targetVisits && SEARCH_LEVEL_USE_NN[level] === !!usedNN
+    ) || null
+  );
 }
 
 // Whether the currently-selected level would search deeper than a position's
-// last recorded targetVisits - the condition for offering a "Deepen" requeue
-// rather than just showing what's already there. A position that's never
-// been evaluated (targetVisits null) isn't "deepenable" - it just needs a
-// plain Queue instead.
-function isDeeper(targetVisits) {
-  return targetVisits != null && SEARCH_LEVEL_ITERATIONS[currentLevel()] > targetVisits;
+// last recorded targetVisits/usedNN - the condition for offering a "Deepen"
+// requeue rather than just showing what's already there. A position that's
+// never been evaluated (targetVisits null) isn't "deepenable" - it just
+// needs a plain Queue instead.
+//
+// NN always counts as deeper than heuristic, regardless of iteration count:
+// an NN level's own far-lower count (see SEARCH_LEVEL_ITERATIONS) reflects a
+// stronger evaluator, not a shallower search, so comparing NN_FAST's 50,000
+// against a heuristic Deep's 900,000,000 by count alone would call switching
+// to NN a downgrade when it's actually the opposite. Switching the other way
+// (heuristic selected over an NN-run position) is correspondingly never
+// "deeper" - a heuristic re-run can't improve on an NN result.
+function isDeeper(targetVisits, usedNN) {
+  if (targetVisits == null) return false;
+  const currentIsNN = SEARCH_LEVEL_USE_NN[currentLevel()];
+  if (currentIsNN && !usedNN) return true;
+  if (!currentIsNN && usedNN) return false;
+  return SEARCH_LEVEL_ITERATIONS[currentLevel()] > targetVisits;
 }
 
 // Whether the currently-selected level is exactly what a position was last
-// run at - the condition for offering a plain "Re-run" (e.g. to get a fresh
-// result at the same depth) rather than a "Deepen".
-function isSameLevel(targetVisits) {
-  return targetVisits != null && SEARCH_LEVEL_ITERATIONS[currentLevel()] === targetVisits;
+// run at (same evaluator, same iteration count) - the condition for offering
+// a plain "Re-run" (e.g. to get a fresh result at the same depth) rather
+// than a "Deepen".
+function isSameLevel(targetVisits, usedNN) {
+  if (targetVisits == null) return false;
+  return (
+    SEARCH_LEVEL_USE_NN[currentLevel()] === !!usedNN && SEARCH_LEVEL_ITERATIONS[currentLevel()] === targetVisits
+  );
 }
 
-// The requeue button label to offer for a position last run at `targetVisits`,
-// or null if the selected level offers nothing beyond what's already there.
-function rerunLabel(targetVisits) {
-  if (isDeeper(targetVisits)) return 'Deepen';
-  if (isSameLevel(targetVisits)) return 'Re-run';
+// The requeue button label to offer for a position last run at
+// `targetVisits`/`usedNN`, or null if the selected level offers nothing
+// beyond what's already there.
+function rerunLabel(targetVisits, usedNN) {
+  if (isDeeper(targetVisits, usedNN)) return 'Deepen';
+  if (isSameLevel(targetVisits, usedNN)) return 'Re-run';
   return null;
 }
 
@@ -391,7 +440,7 @@ function renderQueue({ count, jobs }) {
   queueTableBody.innerHTML = '';
   scheduled.forEach((job, i) => {
     const row = document.createElement('tr');
-    const level = levelLabel(job.targetVisits) || `${job.targetVisits}`;
+    const level = levelLabel(job.targetVisits, job.usedNN) || `${job.targetVisits}`;
     const starts = job.startSeconds == null ? '?' : job.startSeconds === 0 ? 'now' : formatClockTime(new Date(Date.now() + job.startSeconds * 1000));
     const ends = job.endSeconds == null ? '?' : formatClockTime(new Date(Date.now() + job.endSeconds * 1000));
     // Same query-string shape syncUrl() writes, so this is a plain link to
@@ -904,7 +953,7 @@ function renderMovesTable() {
     } else if (pending) {
       statusCell.textContent = 'QUEUED';
     } else if (state === 'expanded' && m.childTargetVisits != null) {
-      statusCell.textContent = `${+(m.childTargetVisits / 1e6).toFixed(2)}M`;
+      statusCell.textContent = `${+(m.childTargetVisits / 1e6).toFixed(2)}M${m.childUsedNN ? ' NN' : ''}`;
     }
 
     // MCTS: avgValue is already stored from the perspective of the
@@ -947,7 +996,7 @@ function renderMovesTable() {
         if (deepeningMoves.has(queueKey(m.move)) || m.childInProgress) {
           actionsCell.appendChild(document.createTextNode('requeued… '));
         } else {
-          const label = rerunLabel(m.childTargetVisits);
+          const label = rerunLabel(m.childTargetVisits, m.childUsedNN);
           if (label) {
             const btn = document.createElement('button');
             btn.className = 'queue-btn';
@@ -998,7 +1047,7 @@ function renderStatus() {
   // search level (VERY_FAST/FAST/.../MAX) isn't shown here - visits alone
   // is the number a reader actually wants at a glance.
   const jobLine = bookEntry
-    ? ` — ${bookEntry.jobStatus} (${(bookEntry.totalVisits / 1e6).toFixed(1)}M visits${solvedSuffix})`
+    ? ` — ${bookEntry.jobStatus} (${(bookEntry.totalVisits / 1e6).toFixed(1)}M${bookEntry.usedNN ? ' NN' : ''} visits${solvedSuffix})`
     : ' — loading…';
 
   if (game.isGameOver()) {
@@ -1019,7 +1068,7 @@ function renderStatus() {
     if (deepeningMoves.has(rootDeepenKey())) {
       statusEl.appendChild(document.createTextNode(' (requeued…)'));
     } else {
-      const label = rerunLabel(bookEntry.targetVisits);
+      const label = rerunLabel(bookEntry.targetVisits, bookEntry.usedNN);
       if (label) {
         const btn = document.createElement('button');
         btn.className = 'queue-btn';

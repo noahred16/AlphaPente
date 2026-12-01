@@ -13,12 +13,32 @@ class EngineError(RuntimeError):
     """Raised when the engine binary exits non-zero or produces bad output."""
 
 
-def run_search(moves: list[str], iterations: int, engine: str = "pente", engine_dir: Path = ENGINE_DIR) -> dict:
+def run_search(
+    moves: list[str],
+    iterations: int,
+    engine: str = "pente",
+    engine_dir: Path = ENGINE_DIR,
+    use_nn: bool = False,
+    min_root_visits: int = 0,
+) -> dict:
     """Run `engine` on the position reached by `moves` (e.g. ["K10", "L9"])
     for `iterations` MCTS simulations, and return its parsed JSON search
-    result (bestMove, topMoves, solvedStatus, etc.)."""
+    result (bestMove, topMoves, solvedStatus, etc.).
+
+    `use_nn` adds `-N` (use the NN evaluator instead of the hand-crafted
+    heuristic one). `min_root_visits` adds `-v <n>` (force every legal root
+    move to get at least that many visits before normal PUCT refinement
+    runs) - the NN levels pair this with a much lower `iterations` count
+    than any heuristic level, since the NN's own policy makes a wide,
+    shallow look stronger than a heuristic's narrow, deep one (see
+    api/tasks/book.py's SEARCH_LEVEL_ITERATIONS/SEARCH_LEVEL_MIN_ROOT_VISITS).
+    """
     position = " ".join(moves)
     cmd = [f"./{engine}", position, str(iterations), "-n", "-j"]
+    if use_nn:
+        cmd.append("-N")
+    if min_root_visits:
+        cmd += ["-v", str(min_root_visits)]
     result = subprocess.run(cmd, cwd=engine_dir, capture_output=True, text=True)
     if result.returncode != 0:
         raise EngineError(f"{engine} exited {result.returncode}: {result.stderr.strip()}")

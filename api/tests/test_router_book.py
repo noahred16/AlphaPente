@@ -8,7 +8,14 @@ from rocksdict import Rdict
 
 from api.main import app
 from api.schemas.book import SearchLevel
-from api.tasks.book import SEARCH_LEVEL_ITERATIONS, depth_search, evaluate_position, set_allowed_moves
+from api.tasks.book import (
+    SEARCH_LEVEL_ITERATIONS,
+    SEARCH_LEVEL_MIN_ROOT_VISITS,
+    SEARCH_LEVEL_USE_NN,
+    depth_search,
+    evaluate_position,
+    set_allowed_moves,
+)
 from api.zobrist import canonicalize
 
 client = TestClient(app)
@@ -56,7 +63,16 @@ def test_post_queues_job(monkeypatch):
     assert response.json() == {"job_id": "fake-task-id", "jobStatus": "QUEUED"}
     # Dispatched in canonical coordinates, not the literal request moves -
     # see api/kv_store.py's module docstring.
-    assert calls == [((CANONICAL_BASE,), {"target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.FAST]})]
+    assert calls == [
+        (
+            (CANONICAL_BASE,),
+            {
+                "target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.FAST],
+                "use_nn": SEARCH_LEVEL_USE_NN[SearchLevel.FAST],
+                "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.FAST],
+            },
+        )
+    ]
 
 
 def test_post_queues_job_at_very_fast_level(monkeypatch):
@@ -66,7 +82,16 @@ def test_post_queues_job_at_very_fast_level(monkeypatch):
     response = client.post("/pente/book", json={"moves": ["K10", "L9"], "level": "VERY_FAST"})
 
     assert response.status_code == 200
-    assert calls == [((CANONICAL_BASE,), {"target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.VERY_FAST]})]
+    assert calls == [
+        (
+            (CANONICAL_BASE,),
+            {
+                "target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.VERY_FAST],
+                "use_nn": SEARCH_LEVEL_USE_NN[SearchLevel.VERY_FAST],
+                "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.VERY_FAST],
+            },
+        )
+    ]
 
 
 def test_post_defaults_to_medium_level(monkeypatch):
@@ -76,7 +101,16 @@ def test_post_defaults_to_medium_level(monkeypatch):
     response = client.post("/pente/book", json={"moves": ["K10", "L9"]})
 
     assert response.status_code == 200
-    assert calls == [((CANONICAL_BASE,), {"target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.MEDIUM]})]
+    assert calls == [
+        (
+            (CANONICAL_BASE,),
+            {
+                "target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.MEDIUM],
+                "use_nn": SEARCH_LEVEL_USE_NN[SearchLevel.MEDIUM],
+                "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.MEDIUM],
+            },
+        )
+    ]
 
 
 def test_post_rejects_illegal_move():
@@ -93,7 +127,56 @@ def test_post_depth_search_queues_job(monkeypatch):
 
     assert response.status_code == 200
     assert response.json() == {"job_id": "fake-task-id", "jobStatus": "QUEUED"}
-    assert calls == [((["K10"],), {"target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.FAST]})]
+    assert calls == [
+        (
+            (["K10"],),
+            {
+                "target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.FAST],
+                "use_nn": SEARCH_LEVEL_USE_NN[SearchLevel.FAST],
+                "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.FAST],
+            },
+        )
+    ]
+
+
+def test_post_queues_job_at_nn_level(monkeypatch):
+    """An NN_* level dispatches with use_nn=True and the level's own
+    root-visit floor - see SEARCH_LEVEL_USE_NN/SEARCH_LEVEL_MIN_ROOT_VISITS."""
+    calls = []
+    monkeypatch.setattr(evaluate_position, "delay", lambda *a, **kw: calls.append((a, kw)) or _FakeAsyncResult())
+
+    response = client.post("/pente/book", json={"moves": ["K10", "L9"], "level": "NN_FAST"})
+
+    assert response.status_code == 200
+    assert calls == [
+        (
+            (CANONICAL_BASE,),
+            {
+                "target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.NN_FAST],
+                "use_nn": True,
+                "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.NN_FAST],
+            },
+        )
+    ]
+
+
+def test_post_depth_search_queues_job_at_nn_level(monkeypatch):
+    calls = []
+    monkeypatch.setattr(depth_search, "delay", lambda *a, **kw: calls.append((a, kw)) or _FakeAsyncResult())
+
+    response = client.post("/pente/book/depth-search", json={"moves": ["K10"], "level": "NN_DEEP"})
+
+    assert response.status_code == 200
+    assert calls == [
+        (
+            (["K10"],),
+            {
+                "target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.NN_DEEP],
+                "use_nn": True,
+                "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.NN_DEEP],
+            },
+        )
+    ]
 
 
 def test_post_depth_search_rejects_illegal_move():
@@ -135,7 +218,16 @@ def test_get_queues_evaluation_when_position_unseen(reader_db, monkeypatch):
     assert body["bestMove"] is None
     assert body["topMoves"] == []
     # Dispatched in canonical coordinates, not the literal request moves.
-    assert calls == [((CANONICAL_BASE,), {"target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.MEDIUM]})]
+    assert calls == [
+        (
+            (CANONICAL_BASE,),
+            {
+                "target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.MEDIUM],
+                "use_nn": SEARCH_LEVEL_USE_NN[SearchLevel.MEDIUM],
+                "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.MEDIUM],
+            },
+        )
+    ]
 
 
 def test_get_does_not_requeue_a_position_already_dispatched(reader_db, monkeypatch):
@@ -171,7 +263,16 @@ def test_get_queues_evaluation_at_the_requested_level(reader_db, monkeypatch):
     response = client.get("/pente/book", params={"moves": ["K10", "L9"], "level": "FAST"})
 
     assert response.status_code == 200
-    assert calls == [((CANONICAL_BASE,), {"target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.FAST]})]
+    assert calls == [
+        (
+            (CANONICAL_BASE,),
+            {
+                "target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.FAST],
+                "use_nn": SEARCH_LEVEL_USE_NN[SearchLevel.FAST],
+                "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.FAST],
+            },
+        )
+    ]
 
 
 def test_can_queue_a_followup_move_while_parent_is_still_unresolved(reader_db, monkeypatch):
@@ -193,12 +294,17 @@ def test_can_queue_a_followup_move_while_parent_is_still_unresolved(reader_db, m
     assert followup_response.status_code == 200
     assert followup_response.json()["jobStatus"] == "QUEUED"
     medium_visits = SEARCH_LEVEL_ITERATIONS[SearchLevel.MEDIUM]
+    medium_kwargs = {
+        "target_visits": medium_visits,
+        "use_nn": SEARCH_LEVEL_USE_NN[SearchLevel.MEDIUM],
+        "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.MEDIUM],
+    }
     # "K10" is itself already canonical, so the parent's dispatch is
     # unaffected - but "K10","L9" isn't, so the follow-up dispatches in its
     # own canonical form.
     assert calls == [
-        ((["K10"],), {"target_visits": medium_visits}),  # the parent, queued by GET
-        ((CANONICAL_BASE,), {"target_visits": medium_visits}),  # the follow-up, queued by POST
+        ((["K10"],), medium_kwargs),  # the parent, queued by GET
+        ((CANONICAL_BASE,), medium_kwargs),  # the follow-up, queued by POST
     ]
 
 
@@ -227,7 +333,16 @@ def test_get_queues_a_bare_entry_left_behind_by_put_allowed_moves(reader_db, mon
     assert response.status_code == 200
     body = response.json()
     assert body["jobStatus"] == "QUEUED"
-    assert calls == [((["K10"],), {"target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.MEDIUM]})]
+    assert calls == [
+        (
+            (["K10"],),
+            {
+                "target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.MEDIUM],
+                "use_nn": SEARCH_LEVEL_USE_NN[SearchLevel.MEDIUM],
+                "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.MEDIUM],
+            },
+        )
+    ]
     # The actual point of allowedMoves showing up in topMoves even with no
     # result yet: "L9" is visible and queueable right now, not after a
     # search finishes.
@@ -247,7 +362,16 @@ def test_get_retries_a_failed_entry(reader_db, monkeypatch):
 
     assert response.status_code == 200
     assert response.json()["jobStatus"] == "QUEUED"
-    assert calls == [((["K10"],), {"target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.MEDIUM]})]
+    assert calls == [
+        (
+            (["K10"],),
+            {
+                "target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.MEDIUM],
+                "use_nn": SEARCH_LEVEL_USE_NN[SearchLevel.MEDIUM],
+                "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.MEDIUM],
+            },
+        )
+    ]
 
 
 def test_get_returns_existing_entry_with_result(reader_db, monkeypatch):
@@ -291,6 +415,7 @@ def test_get_returns_existing_entry_with_result(reader_db, monkeypatch):
             "childBestMoveValue": None,
             "childTotalVisits": None,
             "childArenaExhausted": None,
+            "childUsedNN": None,
         }
     ]
 
@@ -332,6 +457,7 @@ def test_get_surfaces_allowed_move_outside_top_moves(reader_db, monkeypatch):
             "childBestMoveValue": None,
             "childTotalVisits": None,
             "childArenaExhausted": None,
+            "childUsedNN": None,
         },
         {
             "move": "A1",
@@ -349,6 +475,7 @@ def test_get_surfaces_allowed_move_outside_top_moves(reader_db, monkeypatch):
             "childBestMoveValue": None,
             "childTotalVisits": None,
             "childArenaExhausted": None,
+            "childUsedNN": None,
         },
     ]
 
@@ -821,6 +948,37 @@ def test_get_queue_reports_a_ballpark_estimate_for_a_deep_job(reader_db):
     response = client.get("/pente/book/queue")
 
     assert response.json()["jobs"][0]["estimatedSeconds"] == 360
+
+
+def test_get_queue_disambiguates_nn_and_heuristic_jobs_sharing_an_iteration_count(reader_db):
+    """NN_DEEP and VERY_FAST both run 200,000 iterations (see
+    SEARCH_LEVEL_ITERATIONS) - estimated_seconds_for must use usedNN, not
+    iteration count alone, to tell them apart (see estimated_seconds_for's
+    own docstring)."""
+    from api.kv_store import register_queued_job
+
+    register_queued_job(
+        "job1",
+        ["K10"],
+        SEARCH_LEVEL_ITERATIONS[SearchLevel.VERY_FAST],
+        db=reader_db,
+        used_nn=False,
+    )
+    register_queued_job(
+        "job2",
+        ["K10", "L9"],
+        SEARCH_LEVEL_ITERATIONS[SearchLevel.NN_DEEP],
+        db=reader_db,
+        used_nn=True,
+    )
+    assert SEARCH_LEVEL_ITERATIONS[SearchLevel.VERY_FAST] == SEARCH_LEVEL_ITERATIONS[SearchLevel.NN_DEEP]
+
+    response = client.get("/pente/book/queue")
+
+    assert response.status_code == 200
+    jobs = response.json()["jobs"]
+    assert [j["usedNN"] for j in jobs] == [False, True]
+    assert [j["estimatedSeconds"] for j in jobs] == [5, 360]
 
 
 def test_get_queue_reports_no_estimate_for_a_max_job(reader_db):
