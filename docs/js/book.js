@@ -398,6 +398,21 @@ function formatDuration(seconds) {
   return '<1m';
 }
 
+// Human-scale count: "786" below 1,000, "12.3K" below 1,000,000, "1.20M" at
+// or above that - for the Visits column's root-level per-move visit count
+// (see renderMovesTable), which (unlike childTargetVisits' always-at-least-
+// 10,000 values elsewhere) can be anywhere from single digits (an early NN
+// Very Fast search) up into the hundreds of millions (Deep/Max).
+function formatCount(n) {
+  if (n >= 1e6) return `${+(n / 1e6).toFixed(2)}M`;
+  if (n >= 1e3) {
+    const thousands = +(n / 1e3).toFixed(1);
+    // Rounding up to 1,000.0 (e.g. 999,950) belongs in the M tier, not "1000.0K".
+    return thousands >= 1000 ? `${+(n / 1e6).toFixed(2)}M` : `${thousands}K`;
+  }
+  return `${n}`;
+}
+
 function formatClockTime(date) {
   return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 }
@@ -905,9 +920,16 @@ function renderMovesTable() {
   const stab = stabilizerOfBoard(currentStones());
   allowedTopMoves().forEach((m, i) => {
     const row = document.createElement('tr');
-    row.innerHTML = `<td>${i + 1}</td><td></td><td></td><td></td><td></td><td></td><td></td>`;
-    const [moveCell, statusCell, valueCell, childValCell, actionsCell, deleteCell] =
-      [row.children[1], row.children[2], row.children[3], row.children[4], row.children[5], row.children[6]];
+    row.innerHTML = `<td>${i + 1}</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>`;
+    const [moveCell, statusCell, visitsCell, valueCell, childValCell, actionsCell, deleteCell] = [
+      row.children[1],
+      row.children[2],
+      row.children[3],
+      row.children[4],
+      row.children[5],
+      row.children[6],
+      row.children[7],
+    ];
 
     // Every cell in this move's board-symmetry orbit is the exact same
     // logical choice (see orbitOfMove) - list them all, comma-separated,
@@ -955,6 +977,14 @@ function renderMovesTable() {
     } else if (state === 'expanded' && m.childTargetVisits != null) {
       statusCell.textContent = `${+(m.childTargetVisits / 1e6).toFixed(2)}M${m.childUsedNN ? ' NN' : ''}`;
     }
+
+    // Visits: the root-level MCTS visit count this move itself received in
+    // the *parent's* own last search - how much of that search's attention
+    // went to this particular candidate, not anything about its child (see
+    // Status above for that). 0 for a manually-added move the engine never
+    // itself explored (see _to_book_entry) - left blank rather than "0",
+    // same spirit as MCTS's "N/A" below.
+    visitsCell.textContent = m.visits ? formatCount(m.visits) : '';
 
     // MCTS: avgValue is already stored from the perspective of the
     // player actually choosing among these moves - every node's own value is

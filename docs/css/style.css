@@ -388,7 +388,7 @@ body.book-page #status {
 /* Actions (Queue/Deepen/Re-run - see renderMovesTable): its button label
    varies ("Queue" vs. a re-run visit count like "+10M") and was getting
    cramped against its neighbors - give it some breathing room. */
-#moves-table th:nth-child(6), #moves-table td:nth-child(6) {
+#moves-table th:nth-child(7), #moves-table td:nth-child(7) {
   min-width: 4.5em;
 }
 
