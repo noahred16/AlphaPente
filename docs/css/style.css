@@ -381,7 +381,7 @@ body.book-page #status {
    lines rather than forcing the column wide or scrolling. */
 #moves-table td:nth-child(2) {
   white-space: normal;
-  max-width: 140px;
+  max-width: 135px;
   line-height: calc(1em + 4px); /* a little breathing room between wrapped lines */
 }
 
