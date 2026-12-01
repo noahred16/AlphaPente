@@ -237,14 +237,18 @@ function orbitOfMove(move, stab) {
   return [...new Set(stab.map(sym => applySymToMove(move, sym)))];
 }
 
-// Highlights `move`'s board cell while `el` (a table row's move link or
+// Highlights one or more board cells while `el` (a table row's move link or
 // Queue/Deepen/Re-run button) is hovered, so it's easy to see where a move
-// actually is without hunting for its ghost overlay number. No mouseleave
+// actually is without hunting for its ghost overlay number. `moves` is
+// either a single move string or an array (e.g. a whole transposition
+// orbit - see renderMovesTable's Move column) - every cell in it lights up
+// together, since they're all the exact same logical choice. No mouseleave
 // cleanup is needed if a click re-renders the table out from under the
 // pointer - renderBoard clears every cell's `hovered` class each render.
-function highlightCellOnHover(el, move) {
-  el.addEventListener('mouseenter', () => cellAt(move).classList.add('hovered'));
-  el.addEventListener('mouseleave', () => cellAt(move).classList.remove('hovered'));
+function highlightCellOnHover(el, moves, className = 'hovered') {
+  const moveList = Array.isArray(moves) ? moves : [moves];
+  el.addEventListener('mouseenter', () => moveList.forEach(move => cellAt(move).classList.add(className)));
+  el.addEventListener('mouseleave', () => moveList.forEach(move => cellAt(move).classList.remove(className)));
 }
 
 // Same shape the backend enforces (api/schemas/book.py's MoveStr) - guards
@@ -674,9 +678,9 @@ function renderBoard() {
     for (let x = 0; x < BOARD_SIZE; x++) {
       const cell = cells[cellIndex(x, y)];
       cell.innerHTML = '';
-      cell.classList.remove('last-move', 'hovered');
+      cell.classList.remove('last-move', 'hovered', 'hovered-exact');
       cell.style.boxShadow = '';
-      cell.dataset.tooltip = moveStr(x, y); // plain coordinate by default - see the ghost loop below for Child Val
+      cell.dataset.tooltip = moveStr(x, y); // plain coordinate by default - see the ghost loop below for DB Val
       const stoneVal = game.getStoneAt(x, y); // 0=empty, 1=engine BLACK, 2=engine WHITE
       cell.classList.toggle('occupied', stoneVal !== 0);
       if (stoneVal === 1 || stoneVal === 2) {
@@ -791,8 +795,8 @@ function childValueForViewer(m) {
 // tie-breaking against it), leaving the table's own #1 row disagreeing with
 // what bookBestMove just backpropagated. A proven win beats everything;
 // among the rest, not-a-proven-loss beats a proven loss; ties within a tier
-// broken by Child Val (the deeper, more authoritative number) if both have
-// one, falling back to MCTS Val (avgValue) when either doesn't. A move with
+// broken by DB Val (the deeper, more authoritative number) if both have
+// one, falling back to MCTS (avgValue) when either doesn't. A move with
 // no numeric read at all on the field being compared sorts after one that
 // has it; Array.prototype.sort is stable, so two moves with nothing left to
 // compare keep the engine's own strength order (see
@@ -849,20 +853,41 @@ function renderMovesTable() {
   // already "in", so they render identically (no dimming) and only ever
   // offer removal, never adding - a not-yet-allowed move gets added by
   // clicking it on the board instead (see onCellClick).
+  const stab = stabilizerOfBoard(currentStones());
   allowedTopMoves().forEach((m, i) => {
     const row = document.createElement('tr');
-    row.innerHTML = `<td>${i + 1}</td><td><a href="#" class="move-link">${m.move}</a></td><td></td><td></td><td></td><td></td>`;
-    const [statusCell, valueCell, childValCell, actionsCell] =
-      [row.children[2], row.children[3], row.children[4], row.children[5]];
+    row.innerHTML = `<td>${i + 1}</td><td></td><td></td><td></td><td></td><td></td><td></td>`;
+    const [moveCell, statusCell, valueCell, childValCell, actionsCell, deleteCell] =
+      [row.children[1], row.children[2], row.children[3], row.children[4], row.children[5], row.children[6]];
 
-    const moveLink = row.querySelector('.move-link');
-    // Same as clicking this move's cell on the board (see onCellClick) -
-    // every row here is already allowed, so this always plays it.
-    moveLink.addEventListener('click', e => {
-      e.preventDefault();
-      playMove(m.move);
+    // Every cell in this move's board-symmetry orbit is the exact same
+    // logical choice (see orbitOfMove) - list them all, comma-separated,
+    // canonical one (book_db's own stored label, `m.move`) first - rather
+    // than showing only the one literal label book_db happens to store and
+    // leaving its equally-real twins looking unlisted. Each still plays as
+    // itself if clicked (see onCellClick's own reasoning). Hovering
+    // anywhere in the cell - the whole comma-separated list's hitbox, not
+    // just exactly on a label - highlights every cell in the orbit red;
+    // hovering one specific label on top of that also picks out that one
+    // cell with a yellow fill, so it's clear which literal cell a click
+    // there would actually play.
+    const orbit = orbitOfMove(m.move, stab);
+    highlightCellOnHover(moveCell, orbit);
+    orbit.forEach((move, orbitIdx) => {
+      if (orbitIdx > 0) moveCell.appendChild(document.createTextNode(', '));
+      const moveLink = document.createElement('a');
+      moveLink.href = '#';
+      moveLink.className = 'move-link';
+      moveLink.textContent = move;
+      // Same as clicking this move's cell on the board (see onCellClick) -
+      // every row here is already allowed, so this always plays it.
+      moveLink.addEventListener('click', e => {
+        e.preventDefault();
+        playMove(move);
+      });
+      highlightCellOnHover(moveLink, move, 'hovered-exact');
+      moveCell.appendChild(moveLink);
     });
-    highlightCellOnHover(moveLink, m.move);
 
     const state = moveState(m);
     const pending = state === 'queued' || state === 'in-progress';
@@ -882,7 +907,7 @@ function renderMovesTable() {
       statusCell.textContent = `${+(m.childTargetVisits / 1e6).toFixed(2)}M`;
     }
 
-    // MCTS Val: avgValue is already stored from the perspective of the
+    // MCTS: avgValue is already stored from the perspective of the
     // player actually choosing among these moves - every node's own value is
     // recorded for whoever just moved to reach it, and that's this move's
     // own chooser (see childValueForViewer's comment for how this was
@@ -897,9 +922,9 @@ function renderMovesTable() {
     // child happens to be mid-search.
     valueCell.textContent = m.avgValue === null ? 'N/A' : m.avgValue.toFixed(3);
 
-    // Child Val: the avgValue of the best reply found by the child's own,
-    // independent search - one ply further than MCTS Val, so (see
-    // childValueForViewer) it needs exactly one flip MCTS Val itself
+    // DB Val: the avgValue of the best reply found by the child's own,
+    // independent search - one ply further than MCTS, so (see
+    // childValueForViewer) it needs exactly one flip MCTS itself
     // doesn't. Blank if the child's own search hasn't produced anything
     // yet, same as Status's "never expanded" case.
     const childValue = childValueForViewer(m);
@@ -909,8 +934,9 @@ function renderMovesTable() {
 
     // Actions: a Queue/Deepen/Re-run request (only ever one of the three -
     // see rerunLabel - nothing while a job's already in flight, or once
-    // this move is solved, since a proven result doesn't need re-searching)
-    // alongside the always-available remove control.
+    // this move is solved, since a proven result doesn't need re-searching).
+    // The remove control gets its own column (deleteCell, below) instead of
+    // sharing this one.
     if (!pending && m.status === 'UNSOLVED') {
       if (state === 'expanded') {
         // Suppressed once already requeued (see deepeningMoves) - or once
@@ -943,14 +969,15 @@ function renderMovesTable() {
       }
     }
 
-    // Always a remove control - every row here is already allowed (see
-    // allowedTopMoves()), so there's never an add case to offer.
+    // Always a remove control, in its own column - every row here is
+    // already allowed (see allowedTopMoves()), so there's never an add
+    // case to offer.
     const removeBtn = document.createElement('button');
     removeBtn.className = 'remove-btn';
     removeBtn.title = `Delete ${m.move} (and its subtree, unless reachable elsewhere)`;
     removeBtn.textContent = '🗑';
     removeBtn.addEventListener('click', () => removeAllowedMove(m.move, removeBtn));
-    actionsCell.appendChild(removeBtn);
+    deleteCell.appendChild(removeBtn);
 
     movesBody.appendChild(row);
   });
