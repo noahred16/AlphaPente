@@ -23,7 +23,6 @@
     <option value="MAX">Max</option>
   </select>
   <button id="depth-search-btn" title="Queue a job that finds and expands the deepest, most-promising not-yet-searched position down the current best line from here - click again to queue another, one level further">Depth Search</button>
-  <a id="nav-5x5" href="5x5.html">5x5 Demo</a>
   <span id="queue-count" title="Evaluation jobs dispatched but not yet finished" hidden></span>
 </div>
 
@@ -37,7 +36,7 @@
     <div id="moves-wrap">
       <table id="moves-table">
         <thead>
-          <tr><th>#</th><th>Move</th><th>Prior</th><th>Moves</th><th>Status</th><th>MCTS Val</th><th>Child Val</th><th>Actions</th></tr>
+          <tr><th>#</th><th>Move</th><th>Status</th><th>MCTS Val</th><th>Child Val</th><th>Actions</th></tr>
         </thead>
         <tbody></tbody>
       </table>
@@ -66,6 +65,10 @@
     </div>
   </div>
 </div>
+
+<footer id="page-footer">
+  <a id="nav-5x5" href="5x5.html">5x5 Demo</a>
+</footer>
 
 <script src="wasm/pente.js"></script>
 <script src="js/book.js"></script>

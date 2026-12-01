@@ -707,10 +707,12 @@ function renderBoard() {
   // forced center opening, "K10 L9", ...) would otherwise show a move's
   // ghost on only one of several cells that are actually the exact same
   // choice, leaving its other, equally-real cells looking like unexplored
-  // empty squares. Same rank number, same styling, same tooltip on every
-  // cell in the orbit - see onCellClick for the matching click-side half of
-  // this (any of those cells plays as itself - see isKnownMove - rather
-  // than being redirected to whichever twin book_db happens to store).
+  // empty squares. Same rank number and styling on every cell in the
+  // orbit, but the tooltip names THAT cell's own label (not whichever
+  // label the API happened to return) - see onCellClick for the matching
+  // click-side half of this (any of those cells plays as itself - see
+  // isKnownMove - rather than being redirected to whichever twin book_db
+  // happens to store).
   if (bookEntry) {
     const toMoveColor = displayColor(game.getCurrentPlayer()).toLowerCase();
     const moves = allowedTopMoves();
@@ -738,7 +740,7 @@ function renderBoard() {
           cell.style.boxShadow = `inset 0 0 0 999px rgba(0,0,0,${darkness})`;
         }
         if (childValue != null) {
-          cell.dataset.tooltip = `${m.move} - ${childValue.toFixed(3)}`;
+          cell.dataset.tooltip = `${move} - ${childValue.toFixed(3)}`;
         }
         const ghost = document.createElement('div');
         ghost.className = 'stone ghost ' + toMoveColor + (expanded ? ' expanded' : '');
@@ -799,6 +801,14 @@ function statusRank(m) {
   return m.status === 'SOLVED_WIN' ? 0 : m.status === 'SOLVED_LOSS' ? 2 : 1;
 }
 
+// Display-only shorthand for a solvedStatus - the SOLVED_ prefix never
+// carries information a reader doesn't already have from context (the
+// moves table and status bar are both clearly about solved-ness already).
+const SHORT_STATUS = { SOLVED_WIN: 'WIN', SOLVED_LOSS: 'LOSS', SOLVED_DRAW: 'DRAW' };
+function shortStatus(status) {
+  return SHORT_STATUS[status] ?? status;
+}
+
 function compareByValue(a, b) {
   const statusDiff = statusRank(a) - statusRank(b);
   if (statusDiff !== 0) return statusDiff;
@@ -841,14 +851,9 @@ function renderMovesTable() {
   // clicking it on the board instead (see onCellClick).
   allowedTopMoves().forEach((m, i) => {
     const row = document.createElement('tr');
-    row.innerHTML = `<td>${i + 1}</td><td><a href="#" class="move-link">${m.move}</a></td><td></td><td>${m.childMoveCount}</td><td></td><td></td><td></td><td></td>`;
-    const [priorCell, statusCell, valueCell, childValCell, actionsCell] =
-      [row.children[2], row.children[4], row.children[5], row.children[6], row.children[7]];
-
-    // Prior comes from the engine's own policy - null (well, 0, its
-    // placeholder - see _to_book_entry) only for a manually-added move it
-    // never itself evaluated, same condition as avgValue being null.
-    priorCell.textContent = m.avgValue === null ? 'N/A' : m.prior.toFixed(3);
+    row.innerHTML = `<td>${i + 1}</td><td><a href="#" class="move-link">${m.move}</a></td><td></td><td></td><td></td><td></td>`;
+    const [statusCell, valueCell, childValCell, actionsCell] =
+      [row.children[2], row.children[3], row.children[4], row.children[5]];
 
     const moveLink = row.querySelector('.move-link');
     // Same as clicking this move's cell on the board (see onCellClick) -
@@ -870,7 +875,7 @@ function renderMovesTable() {
     // level it was last run at, see SEARCH_LEVEL_ITERATIONS). Never
     // expanded at all: nothing to report yet.
     if (m.status !== 'UNSOLVED') {
-      statusCell.textContent = m.status;
+      statusCell.textContent = shortStatus(m.status);
     } else if (pending) {
       statusCell.textContent = 'QUEUED';
     } else if (state === 'expanded' && m.childTargetVisits != null) {
@@ -958,14 +963,15 @@ function renderStatus() {
 
   // Only worth reporting the book-level solved status once it's actually
   // settled - UNSOLVED is the default/common case, not news.
-  const solvedSuffix = bookEntry && bookEntry.solvedStatus !== 'UNSOLVED' ? `, ${bookEntry.solvedStatus}` : '';
-  const levelText = bookEntry ? levelLabel(bookEntry.targetVisits) : null;
+  const solvedSuffix = bookEntry && bookEntry.solvedStatus !== 'UNSOLVED' ? `, ${shortStatus(bookEntry.solvedStatus)}` : '';
   // Dropped the "'s turn" / "book job:" framing words below - just the
   // status itself - so this line is short enough to not wrap (or at least
   // wrap a lot less often) on a narrow phone screen; see #status's own
-  // min-height comment in style.css for why that wrapping mattered.
+  // min-height comment in style.css for why that wrapping mattered. The
+  // search level (VERY_FAST/FAST/.../MAX) isn't shown here - visits alone
+  // is the number a reader actually wants at a glance.
   const jobLine = bookEntry
-    ? ` — ${bookEntry.jobStatus} (${(bookEntry.totalVisits / 1e6).toFixed(1)}M visits${levelText ? `, ${levelText}` : ''}${solvedSuffix})`
+    ? ` — ${bookEntry.jobStatus} (${(bookEntry.totalVisits / 1e6).toFixed(1)}M visits${solvedSuffix})`
     : ' — loading…';
 
   if (game.isGameOver()) {

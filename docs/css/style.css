@@ -285,6 +285,15 @@ body.book-page #status {
    #layout puts this column next to the board rather than stacking under it. */
 #table-column {
   min-width: 0; /* lets #moves-wrap's overflow-x:auto still work as a flex child */
+  max-width: 420px;
+}
+
+/* Low-traffic link, deliberately out of the way at the bottom of the page -
+   not part of the main book-building workflow (see index.html). */
+#page-footer {
+  margin-top: 2em;
+  font-size: 0.8em;
+  opacity: 0.6;
 }
 
 /* A book candidate move, drawn on an empty cell: faint until it's been
@@ -330,6 +339,7 @@ body.book-page #status {
   margin: 1em auto 0;
   border-collapse: collapse;
   font-size: 0.9em;
+  width: 100%;
 }
 
 #moves-table th, #moves-table td {
@@ -341,11 +351,11 @@ body.book-page #status {
   text-align: left;
 }
 
-/* #, Move, Prior, Moves: always short, predictable content (a row index, a
-   2-3 char move label, a decimal, a small count) - tighten their padding
-   and stop them wrapping so they stay compact, leaving more room for the
-   wider Status/MCTS Val/Child Val/Actions columns on a narrow screen. */
-#moves-table th:nth-child(-n + 4), #moves-table td:nth-child(-n + 4) {
+/* #, Move: always short, predictable content (a row index, a 2-3 char move
+   label) - tighten their padding and stop them wrapping so they stay
+   compact, leaving more room for the wider Status/MCTS Val/Child
+   Val/Actions columns on a narrow screen. */
+#moves-table th:nth-child(-n + 2), #moves-table td:nth-child(-n + 2) {
   padding-left: 4px;
   padding-right: 4px;
   white-space: nowrap;
