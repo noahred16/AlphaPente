@@ -30,7 +30,7 @@
       <option value="NN_DEEP">NN Deep</option>
     </optgroup>
   </select>
-  <button id="depth-search-btn" title="Queue a job that finds and expands the deepest, most-promising not-yet-searched position down the current best line from here - click again to queue another, one level further">Depth Search</button>
+  <button id="depth-search-btn" title="Queue a job that finds the most-promising position to expand down the current best line from here (perspective is whoever's turn it is right now): on our own turn adds only the top few candidate replies, but on the opponent's turn adds every legal reply, since proving we win there means refuting all of them - click again to queue another, one level further">Depth Solve</button>
   <span id="queue-count" title="Evaluation jobs dispatched but not yet finished" hidden></span>
 </div>
 

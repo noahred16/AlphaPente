@@ -24,6 +24,7 @@ def run_search(
     engine_dir: Path = ENGINE_DIR,
     use_nn: bool = False,
     min_root_visits: int = 0,
+    top_n: int | None = None,
 ) -> dict:
     """Run `engine` on the position reached by `moves` (e.g. ["K10", "L9"])
     for `iterations` MCTS simulations, and return its parsed JSON search
@@ -36,6 +37,16 @@ def run_search(
     than any heuristic level, since the NN's own policy makes a wide,
     shallow look stronger than a heuristic's narrow, deep one (see
     api/tasks/book.py's SEARCH_LEVEL_ITERATIONS/SEARCH_LEVEL_MIN_ROOT_VISITS).
+
+    `top_n` adds `-t <n>` (how many ranked topMoves entries to report;
+    engine default is 5). Only worth overriding when a caller genuinely
+    needs every legal root move back - e.g. depth_search's own "Depth
+    Solve" leaf-expansion (api/tasks/book.py), which requests every legal
+    move regardless of whose turn it is at the leaf: an opponent-turn node
+    needs them all as a real, exhaustive proof obligation, and an our-turn
+    node needs the full list too so a board-symmetry collision among the
+    top-ranked moves (see dedupe_symmetric_moves) can't silently shrink its
+    own, smaller selection below what was intended.
     """
     position = " ".join(moves)
     cmd = [f"./{engine}", position, str(iterations), "-n", "-j"]
@@ -43,6 +54,8 @@ def run_search(
         cmd.append("-N")
     if min_root_visits:
         cmd += ["-v", str(min_root_visits)]
+    if top_n is not None:
+        cmd += ["-t", str(top_n)]
     result = subprocess.run(cmd, cwd=engine_dir, capture_output=True, text=True)
     if result.returncode != 0:
         raise EngineError(f"{engine} exited {result.returncode}: {result.stderr.strip()}")

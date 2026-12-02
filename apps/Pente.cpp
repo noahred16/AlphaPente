@@ -23,6 +23,7 @@ int main(int argc, char *argv[]) {
     bool jsonOutput = false;
     bool boardOnly = false;
     int minRootVisits = 0;
+    int topN = 5;
     std::string promisingMovesArg;
     std::string nnPath;
     // Mirrors NNModel.hpp's AlphaNetImpl::kChannels/kResBlocks defaults — not
@@ -34,7 +35,7 @@ int main(int argc, char *argv[]) {
     bool channelsExplicit = false;
     bool resBlocksExplicit = false;
     int opt;
-    while ((opt = getopt(argc, argv, "no:sgm:uNp:b:B:jDM:hc:r:v:")) != -1) {
+    while ((opt = getopt(argc, argv, "no:sgm:uNp:b:B:jDM:hc:r:v:t:")) != -1) {
         if (opt == 'o') numOffsets = std::atoi(optarg);
         else if (opt == 'n') nonInteractive = true;
         else if (opt == 's') useSerial = true;
@@ -51,6 +52,7 @@ int main(int argc, char *argv[]) {
         else if (opt == 'c') { channels = std::atoi(optarg); channelsExplicit = true; }
         else if (opt == 'r') { resBlocks = std::atoi(optarg); resBlocksExplicit = true; }
         else if (opt == 'v') minRootVisits = std::atoi(optarg);
+        else if (opt == 't') topN = std::atoi(optarg);
         else if (opt == 'h') {
             std::cout <<
                 "Usage: pente [options] [\"move string\"] [iterations]\n"
@@ -80,6 +82,11 @@ int main(int argc, char *argv[]) {
                 "                  move in the interactive loop.\n"
                 "  -j              Print one JSON object (search stats + top moves) instead\n"
                 "                  of human-readable text; implies -n\n"
+                "  -t <n>          With -j: how many of the ranked topMoves entries to report\n"
+                "                  (default: 5). Parallel search still always includes any\n"
+                "                  move with an above-baseline prior regardless of this count -\n"
+                "                  pass a number above the board's max legal-move count (e.g.\n"
+                "                  400) to guarantee every legal root move is reported.\n"
                 "  -D              Print the board for the given position and exit (no search)\n"
                 "  -M <moves>      With -D, comma-separated moves to mark on the board as\n"
                 "                  ranked candidates, e.g. -M \"K13,H13,G10\"\n"
@@ -244,7 +251,7 @@ int main(int argc, char *argv[]) {
 
         ParallelMCTS mcts(config);
         if (jsonOutput)
-            GameUtils::runSearchAndReportJSON(mcts, game);
+            GameUtils::runSearchAndReportJSON(mcts, game, topN);
         else if (nonInteractive)
             GameUtils::runSearchAndReport(mcts, game);
         else

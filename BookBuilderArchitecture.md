@@ -231,19 +231,37 @@ returning it, specifically to keep agreeing with that older convention.
   | DEEP | 900,000,000 | ~6min ballpark (really arena-bound) |
   | MAX | 999,000,000 | none — "whatever this machine can hold" |
 
-- **`depth_search`** (the "Depth Search" toolbar button): a second job type
-  alongside plain `evaluate_position`, for iteratively deepening the book's
-  own current best line without having to manually drill into it move by
-  move. Given a starting position, the worker itself — not the caller —
-  finds the actual target: `find_deepest_promising_leaf` (`kv_store.py`)
-  repeatedly follows `compute_book_best_move`'s own ranking one move at a
-  time until it reaches a position that's never actually been searched (no
-  entry at all, or a bare `add_parent_edge` stub with no `result`), then runs
-  the exact same search-and-save path `evaluate_position` uses on that leaf.
+- **`depth_search`** (the "Depth Solve" toolbar button — still
+  `DEPTH_SEARCH`/`depth-search` underneath, only the button's own label
+  changed): a second job type alongside plain `evaluate_position`, for
+  iteratively deepening the book's own current best line without having to
+  manually drill into it move by move. Given a starting position, the
+  worker itself — not the caller — finds the actual target:
+  `find_deepest_promising_leaf` (`kv_store.py`) repeatedly follows
+  `compute_book_best_move`'s own ranking one move at a time until it
+  reaches a position that's never actually been searched (no entry at all,
+  or a bare `add_parent_edge` stub with no `result`) — or one the current
+  selection can actually deepen, see `can_deepen_entry` — then runs the
+  exact same search-and-save path `evaluate_position` uses on that leaf.
   One side effect worth knowing: this is also how a position that was only
   ever *proven* as part of some ancestor's one-ply engine read (never
   independently searched — see the solved-status propagation section above)
   gets turned into real, independently-verified data.
+  - "Solve" (vs. plain search) refers to how many of the leaf's own ranked
+    replies get folded into its `allowedMoves`, which depends on whose turn
+    it is there — derived from ply distance to the *starting* `moves` (no
+    pass in Pente, so turns strictly alternate): on our own turn (an
+    OR-node — proving we win only needs one reply that works) just the top
+    `DEPTH_SOLVE_OUR_TURN_MOVE_LIMIT` (5) candidates get added; on the
+    opponent's turn (an AND-node — proving we win needs every reply
+    refuted) *every* legal reply does, via a `-t` flag on the engine CLI
+    (`DEPTH_SOLVE_OPPONENT_TURN_TOP_N`, comfortably above any board's
+    legal-move ceiling) that makes its own JSON report every one instead of
+    just a handful. The our-turn narrowing is a known, accepted unsoundness
+    in the other direction — if all 5 considered replies turn out lost,
+    `propagate_book_status` will conclude a loss even though an untried 6th
+    move might have won — fixed by hand via `PUT /allowed-moves`, same as
+    any other move the engine didn't rank highly enough to surface itself.
   - The traversal deliberately happens *after* `_search_semaphore.acquire()`,
     not before — so queuing several of these back-to-back (clicking the
     button again before the last one finishes) doesn't have them all resolve
@@ -290,7 +308,7 @@ returning it, specifically to keep agreeing with that older convention.
 - The Queue panel polls `GET /pente/book/queue` on its own timer,
   independent of the per-position poll loop, and chains each job's own
   estimated duration into a running ETA schedule.
-- The toolbar's "Depth Search" button (unlike the per-move Queue/Deepen/
+- The toolbar's "Depth Solve" button (unlike the per-move Queue/Deepen/
   Re-run buttons) has no specific target move to track locally — it just
   POSTs to `/pente/book/depth-search` and is re-enabled as soon as that
   responds, not once the job itself finishes, so clicking it again right

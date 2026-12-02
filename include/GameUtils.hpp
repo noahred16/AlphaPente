@@ -47,7 +47,16 @@ class GameUtils {
     // to stdout instead of the human-readable stats/best-moves text. For scripted
     // consumption, e.g. running the search N times and aggregating across runs.
     static void runSearchAndReportJSON(MCTS &mcts, const PenteGame &game);
-    static void runSearchAndReportJSON(ParallelMCTS &mcts, const PenteGame &game);
+    // topN forwards straight to ParallelMCTS::toJSON's own topN (see its
+    // doc comment) - the book builder's "Depth Solve" passes a value well
+    // above any legal-move count here to make the JSON's topMoves list
+    // exhaustive (every legal root move, not just the usual handful),
+    // needed for both halves of its own leaf-expansion logic: an
+    // opponent-turn leaf needs every reply as a real proof obligation, and
+    // an our-turn leaf needs the full list too so a board-symmetry
+    // collision among the top-ranked moves can't silently shrink its own
+    // smaller selection below what was intended.
+    static void runSearchAndReportJSON(ParallelMCTS &mcts, const PenteGame &game, int topN = 5);
     static void runSearchAndReportJSON(GumbelSearch &mcts, const PenteGame &game);
 
     // Interactive search loop - shared template; explicit instantiations for MCTS and ParallelMCTS

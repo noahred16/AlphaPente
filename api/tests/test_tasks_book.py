@@ -296,6 +296,116 @@ def test_depth_search_expands_the_books_own_best_unexpanded_child(db):
     assert get_entry(root_hash, db=db)["jobStatus"] == "IDLE"
 
 
+def _fake_result_with_moves(moves: list[str]) -> dict:
+    """A minimal engine-shaped result reporting exactly `moves` as ranked
+    candidates, for tests that care about how many of them depth_search
+    folds into allowedMoves rather than about real search quality."""
+    return {
+        "solvedStatus": "UNSOLVED",
+        "rootAvgValue": 0.0,
+        "bestMove": moves[0],
+        "topMoves": [
+            {"move": m, "visits": len(moves) - i, "prior": 0.1, "avgValue": 0.0, "puct": 0.0, "status": "UNSOLVED"}
+            for i, m in enumerate(moves)
+        ],
+    }
+
+
+def test_depth_search_only_adds_the_top_few_candidates_on_our_own_turn(db, monkeypatch):
+    """Our own turn is an OR-node for the proof this button is building
+    (see depth_search's own docstring) - proving we win only ever needs one
+    reply that works, so only DEPTH_SOLVE_OUR_TURN_MOVE_LIMIT of the
+    engine's own ranked candidates get added to the leaf's allowedMoves,
+    even though the (faked) engine reported far more than that."""
+    from api.kv_store import get_entry
+    from api.tasks.book import DEPTH_SOLVE_OUR_TURN_MOVE_LIMIT
+    from api.zobrist import canonicalize
+
+    candidates = [f"A{i}" for i in range(1, 11)]  # 10 distinct, genuinely-empty cells
+    monkeypatch.setattr(
+        "api.tasks.book.run_search", lambda moves, iterations, *a, **kw: _fake_result_with_moves(candidates)
+    )
+
+    depth_search(["K10"], target_visits=100, db=db)  # 0 moves of ply distance from ["K10"] -> our own turn
+
+    _, hash_hex, _ = canonicalize(["K10"])
+    allowed = get_entry(hash_hex, db=db)["allowedMoves"]
+    assert len(allowed) == DEPTH_SOLVE_OUR_TURN_MOVE_LIMIT
+    assert allowed == candidates[:DEPTH_SOLVE_OUR_TURN_MOVE_LIMIT]
+
+
+def test_depth_search_still_finds_five_distinct_candidates_despite_a_symmetric_collision(db, monkeypatch):
+    """L9/L11 are genuine board-symmetric twins of each other relative to a
+    lone stone at K10 (see test_zobrist.py's own confirmation of this exact
+    pair) - a real collision dedupe_symmetric_moves will actually collapse,
+    not a contrived one. If depth_search asked the engine for only its
+    default handful of ranked moves on our own turn (rather than the
+    generous DEPTH_SOLVE_ENGINE_TOP_N it actually requests regardless of
+    whose turn it is), that collision would silently shrink "the top 5" to
+    fewer than 5 real options - the fix is asking generously and letting
+    dedup run on the *full* list before allowed_moves_limit ever narrows
+    it.
+
+    The fake below deliberately mimics the engine's own top_n truncation
+    (rather than just returning every candidate regardless of what was
+    asked for, the way the other fakes in this file do) - otherwise this
+    test could never actually distinguish the fix from the bug it's
+    guarding against: both would see the same untruncated list and produce
+    the same 5 distinct moves, since dedupe_symmetric_moves alone doesn't
+    care what top_n was requested."""
+    from api.kv_store import get_entry
+    from api.tasks.book import DEPTH_SOLVE_OUR_TURN_MOVE_LIMIT
+    from api.zobrist import canonicalize
+
+    ranked = ["L9", "L11", "K9", "J9", "H9", "G9", "F9"]  # L9/L11: confirmed twins; L9 ranked above L11
+
+    def fake_run_search(moves, iterations, *args, top_n=None, **kwargs):
+        return _fake_result_with_moves(ranked[: top_n or 5])  # top_n=None mimics the engine's own default of 5
+
+    monkeypatch.setattr("api.tasks.book.run_search", fake_run_search)
+
+    depth_search(["K10"], target_visits=100, db=db)
+
+    _, hash_hex, _ = canonicalize(["K10"])
+    allowed = get_entry(hash_hex, db=db)["allowedMoves"]
+    assert len(allowed) == DEPTH_SOLVE_OUR_TURN_MOVE_LIMIT
+    assert "L11" not in allowed  # L9 (ranked higher) is the twin pair's surviving representative
+
+
+def test_depth_search_adds_every_reported_candidate_on_the_opponents_turn(db, monkeypatch):
+    """The opponent's turn is an AND-node - proving we win needs every one
+    of their replies refuted, so nothing gets trimmed from allowedMoves
+    there, no matter how many candidates the engine reports.
+
+    Perspective is relative to *this call's own* starting `moves` - ["K10"]
+    itself is "our" turn on the first call (0 plies away), but once it has
+    a result, a second depth_search against that same starting `moves`
+    walks one ply past it to that child, which is now the opponent's turn
+    (odd ply distance) relative to that same starting position."""
+    from api.kv_store import get_entry
+    from api.zobrist import canonicalize
+
+    candidates = [f"A{i}" for i in range(1, 11)]
+    searched_moves = []
+
+    def recording(moves, iterations, *a, **kw):
+        searched_moves.append(list(moves))
+        return _fake_result_with_moves(candidates)
+
+    monkeypatch.setattr("api.tasks.book.run_search", recording)
+
+    depth_search(["K10"], target_visits=100, db=db)  # seeds the root with a result (bestMove: "A1")
+    depth_search(["K10"], target_visits=100, db=db)  # now walks past it to its child
+
+    assert len(searched_moves) == 2
+    assert len(searched_moves[1]) == len(searched_moves[0]) + 1  # one ply deeper - the opponent's turn
+
+    _, hash_hex, _ = canonicalize(searched_moves[1])
+    allowed = get_entry(hash_hex, db=db)["allowedMoves"]
+    assert len(allowed) == len(candidates)
+    assert set(allowed) == set(candidates)
+
+
 def test_depth_search_does_not_redundantly_resolve_the_same_leaf_twice(db, monkeypatch):
     """The whole point of being able to queue several of these in a row: each
     call re-resolves the frontier fresh against whatever the previous one

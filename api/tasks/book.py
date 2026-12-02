@@ -153,6 +153,27 @@ def estimated_seconds_for(target_visits: int, use_nn: bool = False) -> int | Non
 # Redis, which is the real "queue" the backlog stacks up in.
 _search_semaphore = threading.Semaphore(1)
 
+# depth_search's own "Depth Solve" leaf-expansion knobs (see its docstring):
+# an OR-node (our own turn - proving a win only ever needs *one* good reply)
+# gets at most this many new candidates; an AND-node (the opponent's turn -
+# proving a win needs *every* reply refuted) gets every legal one.
+#
+# DEPTH_SOLVE_ENGINE_TOP_N is requested from the engine (run_search's own
+# top_n, -> -t) for *both* cases, not just the AND one - 400 is safely above
+# any real Pente board's legal-move ceiling (19x19 = 361 cells), so the
+# engine's own result["topMoves"] never silently drops a legal move before
+# this module even sees it (see ParallelMCTS::toJSON's own topN/isElevated).
+# The OR case still needs the full, undropped list even though it only
+# keeps DEPTH_SOLVE_OUR_TURN_MOVE_LIMIT of them: dedupe_symmetric_moves runs
+# on whatever the engine returns *before* that cap is applied, and the
+# position's own board symmetry can make two of its genuinely top-ranked
+# moves (e.g. mirror-image replies) collapse into the same canonical child -
+# asking the engine for only 5 to begin with would let a dedup collision
+# silently shrink "the top 5" to 4 or fewer, instead of the cap ever having
+# a real top 5 *distinct* candidates to choose from.
+DEPTH_SOLVE_OUR_TURN_MOVE_LIMIT = 5
+DEPTH_SOLVE_ENGINE_TOP_N = 400
+
 
 class SearchTimedOutError(RuntimeError):
     """Raised by _search_and_save when the engine's own result reports
@@ -183,7 +204,13 @@ def _reset_queue_registry_on_startup(**kwargs) -> None:
 
 
 def _search_and_save(
-    moves: list[str], iterations: int, db: Rdict, use_nn: bool = False, min_root_visits: int = 0
+    moves: list[str],
+    iterations: int,
+    db: Rdict,
+    use_nn: bool = False,
+    min_root_visits: int = 0,
+    top_n: int | None = None,
+    allowed_moves_limit: int | None = None,
 ) -> dict:
     """Must be called with _search_semaphore already held. Runs the actual
     MCTS search at `moves`, persists IN_PROGRESS/FAILED/the final result, and
@@ -202,12 +229,32 @@ def _search_and_save(
     SEARCH_LEVEL_USE_NN/SEARCH_LEVEL_MIN_ROOT_VISITS) - passed straight
     through to run_search, and `use_nn` is persisted via save_entry's
     used_nn so the book remembers which evaluator produced this result.
+
+    `top_n`/`allowed_moves_limit` are depth_search's own "Depth Solve"
+    leaf-expansion knobs (see its docstring) - both None for a plain
+    evaluate_position, which keeps today's behavior of folding in whatever
+    the engine itself reported. `top_n` controls how many ranked moves the
+    *engine* reports at all (passed straight through to run_search) -
+    depth_search passes a generous value here regardless of whose turn it
+    is, not just for an opponent-turn (every-legal-reply) node: this
+    function's own dedup below runs on the engine's full reported list
+    *before* `allowed_moves_limit` ever narrows it, and a position's board
+    symmetry can collapse two genuinely distinct top-ranked replies into
+    one canonical child - asking the engine for only a handful up front
+    would let that collision silently shrink an our-turn node's "top 5" to
+    fewer than 5 real options. `allowed_moves_limit` then caps how many of
+    *those* reported (and deduped) moves actually get folded into
+    allowedMoves - independent of `top_n`, since the engine can report more
+    than were asked for (any above-baseline-prior move gets included
+    regardless of rank - see ParallelMCTS::toJSON's own isElevated), and an
+    our-turn leaf wants an exact cap (e.g. 5) rather than however many
+    happen to qualify that way.
     """
     save_entry(
         moves, job_status=JobStatus.IN_PROGRESS.value, target_visits=iterations, used_nn=use_nn, db=db
     )
     try:
-        result = run_search(moves, iterations, use_nn=use_nn, min_root_visits=min_root_visits)
+        result = run_search(moves, iterations, use_nn=use_nn, min_root_visits=min_root_visits, top_n=top_n)
         if result.get("timedOut"):
             raise SearchTimedOutError(
                 f"engine search timed out at {moves} ({iterations} iterations, use_nn={use_nn}, "
@@ -234,6 +281,8 @@ def _search_and_save(
     _, hash_hex_before_save, _ = canonicalize(moves)
     existing_allowed = (get_entry(hash_hex_before_save, db=db) or {}).get("allowedMoves") or []
     engine_moves = [m["move"] for m in result["topMoves"]]
+    if allowed_moves_limit is not None:
+        engine_moves = engine_moves[:allowed_moves_limit]
     merged_allowed = dedupe_symmetric_allowed_moves(moves, [*existing_allowed, *engine_moves])
 
     hash_hex = save_entry(moves, job_status=JobStatus.IDLE.value, result=result, allowed_moves=merged_allowed, db=db)
@@ -309,11 +358,50 @@ def depth_search(
     use_nn: bool = False,
     min_root_visits: int = 0,
 ) -> dict:
-    """Find the most-promising position reachable from `moves` by repeatedly
-    following the book's own current best-known move (see
-    kv_store.find_deepest_promising_leaf), then run the exact same
-    search-and-save path evaluate_position does, just against that computed
-    target instead of one the caller names directly.
+    """The book UI's "Depth Solve" button. Find the most-promising position
+    reachable from `moves` by repeatedly following the book's own current
+    best-known move (see kv_store.find_deepest_promising_leaf), then run the
+    exact same search-and-save path evaluate_position does, just against
+    that computed target instead of one the caller names directly - except
+    for how many new candidate moves get folded into that leaf's own
+    allowedMoves, which is where "solve" differs from a plain search.
+
+    `moves` - wherever the button was actually pressed - is "us": the side
+    this call is trying to prove a result for. Whose turn it is at the
+    eventual leaf then alternates strictly with ply distance from `moves`
+    (Pente has no pass), so it's derived, not tracked: even distance is our
+    own turn again, odd is the opponent's. That distinction decides how
+    many of the leaf's own ranked replies get added to its allowedMoves -
+    see kv_store.compute_book_solved_status/combine_child_statuses for why
+    the two sides need different treatment here:
+      - Our own turn is an OR-node: proving *we* win only ever needs one
+        reply that works, so only the top DEPTH_SOLVE_OUR_TURN_MOVE_LIMIT
+        candidates get added (via _search_and_save's allowed_moves_limit).
+        This is a deliberate, *unsound* narrowing for the other direction,
+        though - if every one of those candidates turns out lost,
+        propagate_book_status will conclude this node (and everything
+        above it) is a proven loss, even though some untried 6th move
+        might actually have won. That's a known, accepted limitation (same
+        as the rest of this book's curation model): fix a wrongly-declared
+        loss by hand, via PUT /allowed-moves, same as any other move the
+        engine didn't rank highly enough to surface on its own.
+      - The opponent's turn is an AND-node: proving *we* win here needs
+        every one of their replies refuted, so no cap is applied at all
+        (allowed_moves_limit=None) - every legal reply gets added.
+
+    Either way, DEPTH_SOLVE_ENGINE_TOP_N (run_search's own top_n) is
+    requested regardless of whose turn it is - not just for the AND case.
+    dedupe_symmetric_moves runs on the engine's *full* reported list before
+    either cap applies (see _search_and_save), and this position's own
+    board symmetry can make two genuinely distinct top-ranked replies
+    (mirror images of each other) collapse into a single canonical child -
+    asking the engine for only its default handful up front, on the OR
+    side, would let a dedup collision silently shrink "the top 5" to 4 or
+    fewer rather than ever seeing 5 real distinct options to choose from.
+    Asking generously and letting allowed_moves_limit do the narrowing
+    afterward costs nothing extra: top_n only controls how much of the
+    engine's already-computed tree gets serialized into JSON, not how much
+    work the search itself does (see ParallelMCTS::toJSON).
 
     That target isn't always the frontier leaf: find_deepest_promising_leaf
     stops early at the shallowest position along the way whose existing
@@ -330,7 +418,7 @@ def depth_search(
     up. That's also why the traversal itself happens only *after*
     acquire() below, not before it alongside the dispatch-time QUEUED write
     evaluate_position does: queuing several of these back-to-back (e.g.
-    clicking the UI's Depth Search button repeatedly) dispatches them all
+    clicking the UI's Depth Solve button repeatedly) dispatches them all
     against the very same starting `moves`, but each one only resolves its
     own actual frontier once it's actually its turn to search - by which
     point any earlier one from the same batch has already finished and
@@ -348,7 +436,16 @@ def depth_search(
         _search_semaphore.acquire()
         try:
             leaf_moves = find_deepest_promising_leaf(moves, db=db, target_visits=iterations, use_nn=use_nn)
-            return _search_and_save(leaf_moves, iterations, db=db, use_nn=use_nn, min_root_visits=min_root_visits)
+            is_our_turn = (len(leaf_moves) - len(moves)) % 2 == 0
+            return _search_and_save(
+                leaf_moves,
+                iterations,
+                db=db,
+                use_nn=use_nn,
+                min_root_visits=min_root_visits,
+                top_n=DEPTH_SOLVE_ENGINE_TOP_N,
+                allowed_moves_limit=DEPTH_SOLVE_OUR_TURN_MOVE_LIMIT if is_our_turn else None,
+            )
         finally:
             _search_semaphore.release()
     finally:

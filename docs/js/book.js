@@ -468,7 +468,7 @@ function renderQueue({ count, jobs }) {
     // actually about to search (that's only resolved once it's this job's
     // own turn - see api/tasks/book.py's depth_search) - label it as such
     // rather than implying this exact position is what's being searched.
-    const movesLabel = job.jobType === 'DEPTH_SEARCH' ? `Depth search from ${job.moves.join(' ')}` : job.moves.join(' ');
+    const movesLabel = job.jobType === 'DEPTH_SEARCH' ? `Depth solve from ${job.moves.join(' ')}` : job.moves.join(' ');
     row.innerHTML = `<td>${i + 1}</td><td><a class="move-link" href="?${params}">${movesLabel}</a></td><td>${level}</td><td>${starts}</td><td>${ends}</td>`;
     queueTableBody.appendChild(row);
   });
@@ -1359,19 +1359,21 @@ function onDeepenRootClick(btn, label) {
   return requeueEvaluation(moveHistory, rootDeepenKey(), btn, label);
 }
 
-// Depth Search: queues a job that finds its own target rather than searching
-// the current position itself (see queueDepthSearch) - so, unlike
-// Queue/Deepen/Re-run, there's no specific move's state to track locally
-// afterward. The button is only disabled for the moment it takes to confirm
-// the POST landed, not for as long as the search itself runs - clicking it
-// again right away is the whole point (see the toolbar button's title).
+// Depth Solve (the button's own label - still DEPTH_SEARCH/depth-search
+// underneath, see api/tasks/book.py's depth_search): queues a job that
+// finds its own target rather than searching the current position itself
+// (see queueDepthSearch) - so, unlike Queue/Deepen/Re-run, there's no
+// specific move's state to track locally afterward. The button is only
+// disabled for the moment it takes to confirm the POST landed, not for as
+// long as the search itself runs - clicking it again right away is the
+// whole point (see the toolbar button's title).
 async function onDepthSearchClick() {
   depthSearchBtn.disabled = true;
   try {
     await queueDepthSearch(moveHistory, currentLevel());
     loadQueue(); // show it in the queue panel immediately rather than waiting for the next poll
   } catch (e) {
-    statusEl.textContent = `Error queuing depth search: ${e.message}`;
+    statusEl.textContent = `Error queuing depth solve: ${e.message}`;
   } finally {
     depthSearchBtn.disabled = false;
   }

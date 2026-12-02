@@ -369,7 +369,7 @@ void GameUtils::runSearchAndReport(MCTS &mcts, const PenteGame &game) {
     std::cout << '\a' << std::flush;
 }
 
-void GameUtils::runSearchAndReportJSON(ParallelMCTS &mcts, const PenteGame &game) {
+void GameUtils::runSearchAndReportJSON(ParallelMCTS &mcts, const PenteGame &game, int topN) {
     auto wallStart = std::chrono::high_resolution_clock::now();
 
     g_parallelCrashCtx = {&mcts, wallStart, true};
@@ -385,7 +385,7 @@ void GameUtils::runSearchAndReportJSON(ParallelMCTS &mcts, const PenteGame &game
     auto wallEnd = std::chrono::high_resolution_clock::now();
     double wallElapsed = std::chrono::duration<double>(wallEnd - wallStart).count();
 
-    std::cout << mcts.toJSON(wallElapsed) << std::endl;
+    std::cout << mcts.toJSON(wallElapsed, topN) << std::endl;
 }
 
 void GameUtils::runSearchAndReportJSON(MCTS &mcts, const PenteGame &game) {
