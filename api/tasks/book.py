@@ -154,6 +154,23 @@ def estimated_seconds_for(target_visits: int, use_nn: bool = False) -> int | Non
 _search_semaphore = threading.Semaphore(1)
 
 
+class SearchTimedOutError(RuntimeError):
+    """Raised by _search_and_save when the engine's own result reports
+    timedOut (see ParallelMCTS::search's internal wall-clock timeout) -
+    the tree it returned is a real but incomplete sample (e.g. still
+    mid-way through an NN level's own root-visit-floor phase, with every
+    candidate move sitting at roughly the same, far-below-floor visit
+    count and none of them actually differentiated by real exploitation),
+    not the fully-searched result its visit count alone would suggest.
+    Treated the same as any other failed search (see _search_and_save's
+    except clause below) - never persisted as this position's result, so
+    a later request just retries it fresh (see get_book_entry's
+    needs_evaluation) instead of the book trusting a half-finished tree."""
+
+
+
+
+
 @worker_ready.connect
 def _reset_queue_registry_on_startup(**kwargs) -> None:
     """Clears the queue registry once, when the worker actually starts
@@ -175,6 +192,12 @@ def _search_and_save(
     has settled on both a specific target position and its own turn to
     actually search.
 
+    A result that reports timedOut (see SearchTimedOutError) is treated as a
+    failure, not a result: it's real but incomplete, and persisting it would
+    make a half-finished search look like a normal, trustworthy one -
+    nothing downstream (allowedMoves, propagate_book_status, etc.) ever
+    sees it.
+
     `use_nn`/`min_root_visits` are the NN-level parameters (see
     SEARCH_LEVEL_USE_NN/SEARCH_LEVEL_MIN_ROOT_VISITS) - passed straight
     through to run_search, and `use_nn` is persisted via save_entry's
@@ -185,6 +208,11 @@ def _search_and_save(
     )
     try:
         result = run_search(moves, iterations, use_nn=use_nn, min_root_visits=min_root_visits)
+        if result.get("timedOut"):
+            raise SearchTimedOutError(
+                f"engine search timed out at {moves} ({iterations} iterations, use_nn={use_nn}, "
+                f"min_root_visits={min_root_visits}) - discarding its incomplete result"
+            )
     except Exception:
         save_entry(moves, job_status=JobStatus.FAILED.value, db=db)
         raise

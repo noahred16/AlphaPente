@@ -106,6 +106,38 @@ def test_evaluate_position_unregisters_from_the_queue_on_failure(db, monkeypatch
     assert get_queued_jobs(db=db) == []
 
 
+def test_evaluate_position_discards_a_timed_out_search_instead_of_saving_it(db, monkeypatch):
+    """A result that reports timedOut (see ParallelMCTS::search's own
+    internal wall-clock timeout) is a real but incomplete sample - every
+    candidate move left sitting near-uniformly below whatever floor it was
+    supposed to reach, none of them actually differentiated by real
+    exploitation. Saving that as the position's result would make a
+    half-finished search look like a normal, trustworthy one - it should be
+    discarded (treated as FAILED, no result persisted) instead."""
+    from api.kv_store import get_entry
+    from api.tasks.book import SearchTimedOutError
+    from api.zobrist import canonicalize
+
+    def timed_out_run_search(moves, iterations, *args, **kwargs):
+        return {
+            "solvedStatus": "UNSOLVED",
+            "rootAvgValue": 0.0,
+            "bestMove": "L9",
+            "topMoves": [{"move": "L9", "visits": 1, "prior": 1.0, "avgValue": 0.0, "puct": 0.0, "status": "UNSOLVED"}],
+            "timedOut": True,
+        }
+
+    monkeypatch.setattr("api.tasks.book.run_search", timed_out_run_search)
+
+    with pytest.raises(SearchTimedOutError):
+        evaluate_position(["K10"], target_visits=100, db=db)
+
+    _, hash_hex, _ = canonicalize(["K10"])
+    entry = get_entry(hash_hex, db=db)
+    assert entry["jobStatus"] == "FAILED"
+    assert entry.get("result") is None
+
+
 def test_evaluate_position_marks_queued_immediately_even_while_waiting_its_turn(db):
     """The actual fix for a real bug: before this write existed, a
     dispatched-but-still-waiting position's persisted jobStatus stayed

@@ -394,6 +394,13 @@ class ParallelMCTS {
     std::atomic<int> totalInProgress{0};   // selections claimed across all workers
     std::atomic<int> nodeCount{0};
     std::atomic<bool> arenaExhausted_{false};
+    // Set when search()'s own internal wall-clock timeout (see search()'s
+    // comment on timeoutMs) fires before the requested iteration budget
+    // actually completes - the resulting tree is a real but incomplete
+    // sample (e.g. still mid-way through Config::minRootVisits's own
+    // floor-filling phase), not the fully-searched result its visit count
+    // alone would suggest. See toJSON's own "timedOut" field.
+    std::atomic<bool> timedOut_{false};
 
     mutable std::mutex arenaMutex_;  // Guards arena_ for slab refills and fallback allocation
 

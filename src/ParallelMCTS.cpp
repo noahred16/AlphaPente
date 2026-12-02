@@ -476,6 +476,7 @@ ParallelMCTS::~ParallelMCTS() {
 PenteGame::Move ParallelMCTS::search(const PenteGame &game) {
     totalIterations = 0;
     totalInProgress = 0;
+    timedOut_.store(false, std::memory_order_relaxed);
     setupSlabs();
     tl_slab = &workerSlabs_[0];  // main thread uses slab 0 during prepareRoot
     prepareRoot(game);
@@ -507,18 +508,34 @@ PenteGame::Move ParallelMCTS::search(const PenteGame &game) {
     if (config_.numEvalThreads > 0) evalPool_->start();
     workerPool_->start();
 
-    // Scale timeout with iteration count: assume at least 2k iters/sec (measured
-    // throughput for pente_v1_medium — 64ch/3rb — on an idle machine was ~2.4k/sec,
-    // well below the 20k/sec this used to assume), with a 3-minute minimum so a
-    // heavier model or a large reused tree doesn't spuriously cut off a small
-    // interactive request. This is a safety-net ceiling, not an expected duration —
-    // typical throughput on a smaller/fresher tree is much higher than 2k/sec, so
-    // real searches finish well before hitting it.
-    auto timeoutMs = std::chrono::milliseconds(
-        std::max(180000LL, static_cast<long long>(config_.maxIterations) / 2LL));
+    // Scale timeout with iteration count: assume at least 2k iters/sec for the
+    // heuristic evaluator (plenty of real margin there in practice - measured
+    // heuristic throughput is in the tens of thousands/sec, see
+    // api/tasks/book.py's own SEARCH_LEVEL_ITERATIONS benchmarks, so this
+    // ceiling essentially never binds for it), but only 1k iters/sec
+    // (config_.numEvalThreads > 0 - set only when an NN evaluator is in use,
+    // see apps/Pente.cpp) - half that floor, not the same one. The NN
+    // evaluator's own idle-machine throughput was measured at ~2.4k/sec
+    // (pente_v1_medium, 64ch/3rb): reusing the heuristic's 2k/sec floor for
+    // NN runs too left only ~20% headroom over that idle number, which is why
+    // Config::minRootVisits's own deficit-inflated NN_DEEP-sized searches
+    // (hundreds of thousands to low millions of iterations, once every legal
+    // root move needs its own floor) kept tripping this under ordinary
+    // GPU/CPU contention - not actually stuck, just running slower than idle.
+    // Halving the assumed rate for NN runs doubles their own ceiling instead,
+    // without touching the heuristic path's (already huge) margin. 3-minute
+    // minimum either way so a heavier model or a large reused tree doesn't
+    // spuriously cut off a small interactive request. This is a safety-net
+    // ceiling, not an expected duration - a real search finishes well before
+    // hitting it.
+    long long itersPerSec = config_.numEvalThreads > 0 ? 1000LL : 2000LL;
+    auto timeoutMs = std::chrono::milliseconds(std::max(
+        180000LL, static_cast<long long>(config_.maxIterations) * 1000LL / itersPerSec));
     bool completed = workerPool_->waitForCompletion(timeoutMs);
-    if (!completed)
+    if (!completed) {
         std::cerr << "Warning: parallel MCTS search timed out\n";
+        timedOut_.store(true, std::memory_order_relaxed);
+    }
 
     workerPool_->stop();
     if (config_.numEvalThreads > 0) {
@@ -1052,6 +1069,7 @@ std::string ParallelMCTS::toJSON(double wallTime, int topN) const {
         out << "\"arenaUtilizationPct\":" << (100.0 * arena_->bytesUsed() / arena_->totalSize()) << ",";
     }
     out << "\"arenaExhausted\":" << (arenaExhausted_.load(std::memory_order_relaxed) ? "true" : "false") << ",";
+    out << "\"timedOut\":" << (timedOut_.load(std::memory_order_relaxed) ? "true" : "false") << ",";
     SolvedStatus rootStatus = root_ ? root_->solvedStatus.load(std::memory_order_relaxed) : SolvedStatus::UNSOLVED;
     out << "\"solvedStatus\":\"" << (root_ ? solvedStatusName(rootStatus) : "N/A") << "\",";
     double rootVisits = root_ ? root_->visits.load(std::memory_order_relaxed) : 0;
