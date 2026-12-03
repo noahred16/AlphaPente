@@ -1128,7 +1128,7 @@ function renderMovesTable() {
   allowedTopMoves().forEach((m, i) => {
     const row = document.createElement('tr');
     row.innerHTML = `<td>${i + 1}</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>`;
-    const [moveCell, statusCell, visitsCell, valueCell, childValCell, actionsCell, deleteCell] = [
+    const [moveCell, priorCell, visitsCell, valueCell, childValCell, actionsCell, deleteCell] = [
       row.children[1],
       row.children[2],
       row.children[3],
@@ -1170,28 +1170,27 @@ function renderMovesTable() {
     const state = moveState(m);
     const pending = state === 'queued' || state === 'in-progress';
 
-    // Status: a proven result beats everything else; a job in flight (either
-    // backend-confirmed "in progress" or just locally queued - see
-    // moveState) hasn't produced one yet, so that beats reporting how much
-    // search this move already has; otherwise, once actually expanded, how
-    // far it's been searched (in millions of visits - a plain read of the
-    // level it was last run at, see SEARCH_LEVEL_ITERATIONS). Never
-    // expanded at all: nothing to report yet.
-    if (m.status !== 'UNSOLVED') {
-      statusCell.textContent = shortStatus(m.status);
-    } else if (pending) {
-      statusCell.textContent = 'QUEUED';
-    } else if (state === 'expanded' && m.childTargetVisits != null) {
-      statusCell.textContent = `${+(m.childTargetVisits / 1e6).toFixed(2)}M${m.childUsedNN ? ' NN' : ''}`;
-    }
+    // Priors: the engine's own heuristic/NN policy weight for this move,
+    // straight from its last search at the parent - same precision the
+    // engine's own text dump uses (see ParallelMCTS::toJSON's ostream
+    // setprecision(3)). Always a real number, never blank - 0.0 is the
+    // schema's own default for a manually-added move the engine never
+    // itself explored (see _to_book_entry), same as a legitimately-computed
+    // near-zero prior, so there's no "never expanded" case to special-case
+    // here the way Visits/MCTS below do.
+    priorCell.textContent = m.prior.toFixed(3);
 
     // Visits: the root-level MCTS visit count this move itself received in
     // the *parent's* own last search - how much of that search's attention
-    // went to this particular candidate, not anything about its child (see
-    // Status above for that). 0 for a manually-added move the engine never
-    // itself explored (see _to_book_entry) - left blank rather than "0",
-    // same spirit as MCTS's "N/A" below.
-    visitsCell.textContent = m.visits ? formatCount(m.visits) : '';
+    // went to this particular candidate, not anything about its child. A
+    // proven result beats reporting that count, same precedence the old
+    // Status column gave it (see git history) - it's the one case that'd
+    // otherwise have nowhere left to show at all now that column's gone. 0
+    // for a manually-added move the engine never itself explored (see
+    // _to_book_entry) - left blank rather than "0", same spirit as MCTS's
+    // "N/A" below.
+    visitsCell.textContent =
+      m.status !== 'UNSOLVED' ? shortStatus(m.status) : m.visits ? formatCount(m.visits) : '';
     visitsCell.classList.toggle('heuristic-result', !bookEntry.usedNN);
 
     // MCTS: avgValue is already stored from the perspective of the
