@@ -745,12 +745,19 @@ std::vector<MCTS::TopMove> MCTS::getTopMoves(int topN) const {
         moves.push_back(top);
     }
 
+    // Same ranking ParallelMCTS::getTopMoves uses: SOLVED_WIN first, then
+    // UNSOLVED by visits (ties broken by avgValue - a root-visit floor, see
+    // Config::minRootVisits, routinely ties many root moves on visits alone,
+    // leaving nothing else for an otherwise visits-only comparator to order
+    // them by), SOLVED_LOSS/SOLVED_DRAW last.
     std::sort(moves.begin(), moves.end(), [](const TopMove &a, const TopMove &b) {
-        if (a.solvedStatus == SolvedStatus::SOLVED_WIN && b.solvedStatus != SolvedStatus::SOLVED_WIN)
-            return true;
-        if (a.solvedStatus != SolvedStatus::SOLVED_WIN && b.solvedStatus == SolvedStatus::SOLVED_WIN)
-            return false;
-        return a.visits > b.visits;
+        auto rank = [](SolvedStatus s) {
+            return s == SolvedStatus::SOLVED_WIN ? 0 : s == SolvedStatus::UNSOLVED ? 1 : 2;
+        };
+        int ra = rank(a.solvedStatus), rb = rank(b.solvedStatus);
+        if (ra != rb) return ra < rb;
+        if (a.visits != b.visits) return a.visits > b.visits;
+        return a.avgValue > b.avgValue;
     });
 
     if (static_cast<int>(moves.size()) > topN)
@@ -867,12 +874,17 @@ void MCTS::printBestMoves(int topN) const {
         moves.push_back(info);
     }
 
+    // Same ranking getTopMoves uses - see its own comment on why the
+    // avgValue tiebreak matters once visits alone tie (a root-visit floor
+    // routinely does this).
     std::sort(moves.begin(), moves.end(), [](const MoveInfo &a, const MoveInfo &b) {
-        if (a.solvedStatus == SolvedStatus::SOLVED_WIN && b.solvedStatus != SolvedStatus::SOLVED_WIN)
-            return true;
-        if (a.solvedStatus != SolvedStatus::SOLVED_WIN && b.solvedStatus == SolvedStatus::SOLVED_WIN)
-            return false;
-        return a.visits > b.visits;
+        auto rank = [](SolvedStatus s) {
+            return s == SolvedStatus::SOLVED_WIN ? 0 : s == SolvedStatus::UNSOLVED ? 1 : 2;
+        };
+        int ra = rank(a.solvedStatus), rb = rank(b.solvedStatus);
+        if (ra != rb) return ra < rb;
+        if (a.visits != b.visits) return a.visits > b.visits;
+        return a.avgVal > b.avgVal;
     });
 
     int movesConsidered = static_cast<int>(moves.size());
@@ -963,12 +975,17 @@ void MCTS::printMovesFromNode(MCTS::Node *node, int topN) const {
         moves.push_back(info);
     }
 
+    // Same ranking getTopMoves uses - see its own comment on why the
+    // avgValue tiebreak matters once visits alone tie (a root-visit floor
+    // routinely does this).
     std::sort(moves.begin(), moves.end(), [](const MoveInfo &a, const MoveInfo &b) {
-        if (a.solvedStatus == SolvedStatus::SOLVED_WIN && b.solvedStatus != SolvedStatus::SOLVED_WIN)
-            return true;
-        if (a.solvedStatus != SolvedStatus::SOLVED_WIN && b.solvedStatus == SolvedStatus::SOLVED_WIN)
-            return false;
-        return a.visits > b.visits;
+        auto rank = [](SolvedStatus s) {
+            return s == SolvedStatus::SOLVED_WIN ? 0 : s == SolvedStatus::UNSOLVED ? 1 : 2;
+        };
+        int ra = rank(a.solvedStatus), rb = rank(b.solvedStatus);
+        if (ra != rb) return ra < rb;
+        if (a.visits != b.visits) return a.visits > b.visits;
+        return a.avgVal > b.avgVal;
     });
 
     int movesConsidered = static_cast<int>(moves.size());

@@ -835,10 +835,13 @@ void ParallelMCTS::printStats(double wallTime, double /*cpuTime*/) const {
 void ParallelMCTS::printBestMoves(int n) const {
     if (!root_ || root_->childCapacity == 0) return;
 
-    // Collect and sort: SOLVED_WIN first, then UNSOLVED by visits, SOLVED_LOSS last
+    // Collect and sort: SOLVED_WIN first, then UNSOLVED by visits (ties
+    // broken by avgValue - see getTopMoves's own comparator for why),
+    // SOLVED_LOSS last
     struct Entry {
         int index;
         int32_t visits;
+        double avgValue;
         SolvedStatus status;
     };
     std::vector<Entry> entries;
@@ -846,9 +849,9 @@ void ParallelMCTS::printBestMoves(int n) const {
     for (int i = 0; i < root_->childCapacity; ++i) {
         const ThreadSafeNode *child = root_->children[i];
         if (!child) continue;
-        entries.push_back({i,
-                           child->visits.load(std::memory_order_relaxed),
-                           child->solvedStatus.load(std::memory_order_relaxed)});
+        int32_t visits = child->visits.load(std::memory_order_relaxed);
+        double avgValue = visits > 0 ? child->totalValue.load(std::memory_order_relaxed) / visits : 0.0;
+        entries.push_back({i, visits, avgValue, child->solvedStatus.load(std::memory_order_relaxed)});
     }
     std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
         auto rank = [](SolvedStatus s) {
@@ -857,7 +860,8 @@ void ParallelMCTS::printBestMoves(int n) const {
         };
         int ra = rank(a.status), rb = rank(b.status);
         if (ra != rb) return ra < rb;
-        return a.visits > b.visits;
+        if (a.visits != b.visits) return a.visits > b.visits;
+        return a.avgValue > b.avgValue;
     });
 
     int show = std::min(n, static_cast<int>(entries.size()));
@@ -978,6 +982,7 @@ std::vector<ParallelMCTS::TopMove> ParallelMCTS::getTopMoves(int topN) const {
     struct Entry {
         int index;
         int32_t visits;
+        double avgValue;
         SolvedStatus status;
     };
     std::vector<Entry> entries;
@@ -988,8 +993,9 @@ std::vector<ParallelMCTS::TopMove> ParallelMCTS::getTopMoves(int topN) const {
         // visited it yet - so this doesn't skip one just because it has no
         // node.
         if (!child && !isElevated(i)) continue;
-        entries.push_back({i,
-                           child ? child->visits.load(std::memory_order_relaxed) : 0,
+        int32_t visits = child ? child->visits.load(std::memory_order_relaxed) : 0;
+        double avgValue = (child && visits > 0) ? child->totalValue.load(std::memory_order_relaxed) / visits : 0.0;
+        entries.push_back({i, visits, avgValue,
                            child ? child->solvedStatus.load(std::memory_order_relaxed) : SolvedStatus::UNSOLVED});
     }
     std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
@@ -999,7 +1005,16 @@ std::vector<ParallelMCTS::TopMove> ParallelMCTS::getTopMoves(int topN) const {
         };
         int ra = rank(a.status), rb = rank(b.status);
         if (ra != rb) return ra < rb;
-        return a.visits > b.visits;
+        // A root-visit floor (-v, see api/engine.py's run_search) can leave
+        // many candidates tied at the exact same visit count - without this,
+        // std::sort has nothing left to order them by and its result among
+        // ties isn't guaranteed to track move quality at all (not a stable
+        // sort, and the ties came in original child-index order to begin
+        // with, not strength order). avgValue is the next-best signal MCTS
+        // actually has for an otherwise-tied move - the same term PUCT's own
+        // exploitation half already ranks by.
+        if (a.visits != b.visits) return a.visits > b.visits;
+        return a.avgValue > b.avgValue;
     });
 
     double sqrtRootVisits = std::sqrt(static_cast<double>(root_->visits.load(std::memory_order_relaxed)));
