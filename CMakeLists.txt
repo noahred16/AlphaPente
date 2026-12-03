@@ -42,7 +42,16 @@ endif()
 # Find Torch before OpenMP: LibTorch bundles its own libgomp, so when Torch is
 # present we skip the separate OpenMP link to avoid loading two OpenMP runtimes.
 
-if(NOT DEFINED CMAKE_PREFIX_PATH AND EXISTS "/opt/libtorch")
+if(NOT DEFINED CMAKE_PREFIX_PATH AND EXISTS "${CMAKE_SOURCE_DIR}/libs/libtorch")
+  # Prefer the project's own vendored, CUDA-enabled LibTorch over a system
+  # /opt/libtorch install: docker-compose.yml points api/worker's own
+  # LD_LIBRARY_PATH at this same libs/libtorch/lib for the bind-mounted
+  # pente/unit_tests binaries built here, and linking against a different
+  # LibTorch build produces a binary that crashes at runtime in those
+  # containers with an ABI mismatch ("symbol has different size") even
+  # though it runs fine standalone on the host.
+  list(APPEND CMAKE_PREFIX_PATH "${CMAKE_SOURCE_DIR}/libs/libtorch")
+elseif(NOT DEFINED CMAKE_PREFIX_PATH AND EXISTS "/opt/libtorch")
   list(APPEND CMAKE_PREFIX_PATH "/opt/libtorch")
 endif()
 
