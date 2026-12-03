@@ -82,6 +82,42 @@ def test_evaluate_position_collapses_symmetric_duplicates_from_a_real_search(db)
         seen_child_hashes.add(child_hash)
 
 
+def test_evaluate_position_still_finds_five_distinct_candidates_despite_a_symmetric_collision(db, monkeypatch):
+    """The standard-queue analogue of
+    test_depth_search_still_finds_five_distinct_candidates_despite_a_symmetric_collision:
+    L9/L11 are genuine board-symmetric twins of each other relative to a
+    lone stone at K10 (see test_zobrist.py's own confirmation of this exact
+    pair). Before evaluate_position also asked the engine generously
+    (ENGINE_TOP_N_GENEROUS) and deduped before capping, it relied on the
+    engine's own default top_n of 5 to decide "the top 5" - so a symmetric
+    collision among those 5 silently shrank the position's allowedMoves
+    (and so its displayed topMoves, since the frontend only shows
+    isAllowed entries) to 4 real options instead of backfilling the
+    next-best distinct one.
+
+    The fake below deliberately mimics the engine's own top_n truncation
+    (rather than just returning every candidate regardless of what was
+    asked for) - otherwise this test couldn't distinguish the fix from the
+    bug it's guarding against."""
+    from api.kv_store import get_entry
+    from api.tasks.book import STANDARD_TOP_MOVES_LIMIT
+    from api.zobrist import canonicalize
+
+    ranked = ["L9", "L11", "K9", "J9", "H9", "G9", "F9"]  # L9/L11: confirmed twins; L9 ranked above L11
+
+    def fake_run_search(moves, iterations, *args, top_n=None, **kwargs):
+        return _fake_result_with_moves(ranked[: top_n or 5])  # top_n=None mimics the engine's own default of 5
+
+    monkeypatch.setattr("api.tasks.book.run_search", fake_run_search)
+
+    evaluate_position(["K10"], target_visits=100, db=db)
+
+    _, hash_hex, _ = canonicalize(["K10"])
+    allowed = get_entry(hash_hex, db=db)["allowedMoves"]
+    assert len(allowed) == STANDARD_TOP_MOVES_LIMIT
+    assert "L11" not in allowed  # L9 (ranked higher) is the twin pair's surviving representative
+
+
 def test_evaluate_position_unregisters_from_the_queue_when_done(db):
     from api.kv_store import get_queued_jobs
 
@@ -340,7 +376,7 @@ def test_depth_search_still_finds_five_distinct_candidates_despite_a_symmetric_c
     pair) - a real collision dedupe_symmetric_moves will actually collapse,
     not a contrived one. If depth_search asked the engine for only its
     default handful of ranked moves on our own turn (rather than the
-    generous DEPTH_SOLVE_ENGINE_TOP_N it actually requests regardless of
+    generous ENGINE_TOP_N_GENEROUS it actually requests regardless of
     whose turn it is), that collision would silently shrink "the top 5" to
     fewer than 5 real options - the fix is asking generously and letting
     dedup run on the *full* list before allowed_moves_limit ever narrows

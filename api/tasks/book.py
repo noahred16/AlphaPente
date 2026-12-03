@@ -153,26 +153,36 @@ def estimated_seconds_for(target_visits: int, use_nn: bool = False) -> int | Non
 # Redis, which is the real "queue" the backlog stacks up in.
 _search_semaphore = threading.Semaphore(1)
 
-# depth_search's own "Depth Solve" leaf-expansion knobs (see its docstring):
+# Shared by both evaluate_position and depth_search: request this many
+# ranked moves from the engine (run_search's own top_n, -> -t) rather than
+# its own default of 5, and always dedupe_symmetric_moves the *full* result
+# before any display/allowedMoves cap is applied - see _search_and_save.
+# 400 is safely above any real Pente board's legal-move ceiling (19x19 =
+# 361 cells), so result["topMoves"] never silently drops a legal move
+# before this module even sees it (see ParallelMCTS::toJSON's own
+# topN/isElevated).
+#
+# This matters even for a cap as small as evaluate_position's own
+# STANDARD_TOP_MOVES_LIMIT below: a position's board symmetry can make two
+# of its genuinely top-ranked moves (e.g. mirror-image replies) collapse
+# into the same canonical child once dedupe_symmetric_moves runs. Asking
+# the engine for only 5 (or whatever the intended cap is) to begin with
+# would let that collision silently shrink "the top 5" to 4 or fewer,
+# instead of the cap ever having a real top 5 *distinct* candidates to
+# choose from in the first place.
+ENGINE_TOP_N_GENEROUS = 400
+
+# evaluate_position's own display/allowedMoves cap (see _search_and_save's
+# topmoves_limit) - the engine's own previous default, preserved here now
+# that the engine itself is always asked generously (ENGINE_TOP_N_GENEROUS)
+# instead of relying on its own default to do this capping job.
+STANDARD_TOP_MOVES_LIMIT = 5
+
+# depth_search's own "Depth Solve" leaf-expansion knob (see its docstring):
 # an OR-node (our own turn - proving a win only ever needs *one* good reply)
 # gets at most this many new candidates; an AND-node (the opponent's turn -
 # proving a win needs *every* reply refuted) gets every legal one.
-#
-# DEPTH_SOLVE_ENGINE_TOP_N is requested from the engine (run_search's own
-# top_n, -> -t) for *both* cases, not just the AND one - 400 is safely above
-# any real Pente board's legal-move ceiling (19x19 = 361 cells), so the
-# engine's own result["topMoves"] never silently drops a legal move before
-# this module even sees it (see ParallelMCTS::toJSON's own topN/isElevated).
-# The OR case still needs the full, undropped list even though it only
-# keeps DEPTH_SOLVE_OUR_TURN_MOVE_LIMIT of them: dedupe_symmetric_moves runs
-# on whatever the engine returns *before* that cap is applied, and the
-# position's own board symmetry can make two of its genuinely top-ranked
-# moves (e.g. mirror-image replies) collapse into the same canonical child -
-# asking the engine for only 5 to begin with would let a dedup collision
-# silently shrink "the top 5" to 4 or fewer, instead of the cap ever having
-# a real top 5 *distinct* candidates to choose from.
 DEPTH_SOLVE_OUR_TURN_MOVE_LIMIT = 5
-DEPTH_SOLVE_ENGINE_TOP_N = 400
 
 
 class SearchTimedOutError(RuntimeError):
@@ -210,6 +220,7 @@ def _search_and_save(
     use_nn: bool = False,
     min_root_visits: int = 0,
     top_n: int | None = None,
+    topmoves_limit: int | None = None,
     allowed_moves_limit: int | None = None,
 ) -> dict:
     """Must be called with _search_semaphore already held. Runs the actual
@@ -230,25 +241,36 @@ def _search_and_save(
     through to run_search, and `use_nn` is persisted via save_entry's
     used_nn so the book remembers which evaluator produced this result.
 
-    `top_n`/`allowed_moves_limit` are depth_search's own "Depth Solve"
-    leaf-expansion knobs (see its docstring) - both None for a plain
-    evaluate_position, which keeps today's behavior of folding in whatever
-    the engine itself reported. `top_n` controls how many ranked moves the
-    *engine* reports at all (passed straight through to run_search) -
-    depth_search passes a generous value here regardless of whose turn it
-    is, not just for an opponent-turn (every-legal-reply) node: this
-    function's own dedup below runs on the engine's full reported list
-    *before* `allowed_moves_limit` ever narrows it, and a position's board
-    symmetry can collapse two genuinely distinct top-ranked replies into
-    one canonical child - asking the engine for only a handful up front
-    would let that collision silently shrink an our-turn node's "top 5" to
-    fewer than 5 real options. `allowed_moves_limit` then caps how many of
-    *those* reported (and deduped) moves actually get folded into
-    allowedMoves - independent of `top_n`, since the engine can report more
-    than were asked for (any above-baseline-prior move gets included
-    regardless of rank - see ParallelMCTS::toJSON's own isElevated), and an
-    our-turn leaf wants an exact cap (e.g. 5) rather than however many
-    happen to qualify that way.
+    `top_n`/`topmoves_limit`/`allowed_moves_limit` all exist for the same
+    reason: this function's own dedupe_symmetric_moves call below must run
+    on the engine's *full* reported list before anything narrows it, or a
+    position's board symmetry can collapse two genuinely distinct
+    top-ranked replies into one canonical child and silently shrink an
+    intended "top N" below N real options - see ENGINE_TOP_N_GENEROUS's own
+    comment. They apply to two independent things, though:
+
+    - `top_n` controls how many ranked moves the *engine itself* reports
+      (passed straight through to run_search) - both evaluate_position and
+      depth_search now pass ENGINE_TOP_N_GENEROUS here rather than relying
+      on the engine's own default of 5, specifically so the dedupe below
+      has the full field to work with. (The engine can still report more
+      than asked for regardless - any above-baseline-prior move gets
+      included no matter its rank - see ParallelMCTS::toJSON's own
+      isElevated.)
+    - `topmoves_limit` then caps how many of those reported-and-deduped
+      moves actually end up in result["topMoves"] itself (and so in
+      whatever's persisted/returned) - evaluate_position passes
+      STANDARD_TOP_MOVES_LIMIT (preserving its old "engine's top 5"
+      display size, just no longer vulnerable to a dedup collision
+      shrinking it). depth_search leaves this None: an AND-node leaf's
+      every-legal-reply requirement, and an OR-node leaf's own desire to
+      keep every elevated candidate visible even outside its
+      allowedMoves, both want the full deduped list kept here.
+    - `allowed_moves_limit` separately caps how many of those moves get
+      folded into allowedMoves specifically - only depth_search's OR-node
+      case uses this (topmoves_limit already does the equivalent job for
+      evaluate_position, so its own allowed_moves_limit stays None and
+      unions in everything topmoves_limit left).
     """
     save_entry(
         moves, job_status=JobStatus.IN_PROGRESS.value, target_visits=iterations, used_nn=use_nn, db=db
@@ -270,6 +292,8 @@ def _search_and_save(
     # collapse those before anything derived from result["topMoves"] gets
     # computed or persisted. See dedupe_symmetric_moves's own docstring.
     result["topMoves"] = dedupe_symmetric_moves(moves, result["topMoves"])
+    if topmoves_limit is not None:
+        result["topMoves"] = result["topMoves"][:topmoves_limit]
 
     # A move the engine itself found and ranked is, by definition, in
     # scope for this position's proof - union it into allowedMoves rather
@@ -337,6 +361,15 @@ def evaluate_position(
     GET /pente/book/queue), each duplicate making the real backlog longer
     and so the window for yet another duplicate even wider.
 
+    Asks the engine generously (ENGINE_TOP_N_GENEROUS) and caps the result
+    back down to STANDARD_TOP_MOVES_LIMIT only *after* deduping symmetric
+    duplicates - see _search_and_save's own docstring and
+    ENGINE_TOP_N_GENEROUS's comment. Without this, a position with any
+    board symmetry (the forced center opening, say) could have two of its
+    genuinely top-ranked replies collapse into the same canonical child,
+    silently shrinking what's supposed to be a real "top 5" down to 4 or
+    fewer distinct options instead of backfilling the next-best one.
+
     `db` is a test-only escape hatch (defaults to the real book_db) - it
     isn't JSON-serializable, so never pass it through .delay()/apply_async();
     only call this directly (as tests do) with an explicit db.
@@ -355,7 +388,15 @@ def evaluate_position(
     try:
         _search_semaphore.acquire()
         try:
-            return _search_and_save(moves, iterations, db=db, use_nn=use_nn, min_root_visits=min_root_visits)
+            return _search_and_save(
+                moves,
+                iterations,
+                db=db,
+                use_nn=use_nn,
+                min_root_visits=min_root_visits,
+                top_n=ENGINE_TOP_N_GENEROUS,
+                topmoves_limit=STANDARD_TOP_MOVES_LIMIT,
+            )
         finally:
             _search_semaphore.release()
     finally:
@@ -401,8 +442,8 @@ def depth_search(
         every one of their replies refuted, so no cap is applied at all
         (allowed_moves_limit=None) - every legal reply gets added.
 
-    Either way, DEPTH_SOLVE_ENGINE_TOP_N (run_search's own top_n) is
-    requested regardless of whose turn it is - not just for the AND case.
+    Either way, ENGINE_TOP_N_GENEROUS (run_search's own top_n) is requested
+    regardless of whose turn it is - not just for the AND case.
     dedupe_symmetric_moves runs on the engine's *full* reported list before
     either cap applies (see _search_and_save), and this position's own
     board symmetry can make two genuinely distinct top-ranked replies
@@ -413,7 +454,11 @@ def depth_search(
     Asking generously and letting allowed_moves_limit do the narrowing
     afterward costs nothing extra: top_n only controls how much of the
     engine's already-computed tree gets serialized into JSON, not how much
-    work the search itself does (see ParallelMCTS::toJSON).
+    work the search itself does (see ParallelMCTS::toJSON). This leaf's own
+    result["topMoves"] is left at its full deduped length regardless
+    (topmoves_limit=None) - unlike evaluate_position's own capped display,
+    a Depth Solve leaf wants every elevated candidate visible, even the
+    ones that don't make allowedMoves on the OR side.
 
     That target isn't always the frontier leaf: find_deepest_promising_leaf
     stops early at the shallowest position along the way whose existing
@@ -455,7 +500,7 @@ def depth_search(
                 db=db,
                 use_nn=use_nn,
                 min_root_visits=min_root_visits,
-                top_n=DEPTH_SOLVE_ENGINE_TOP_N,
+                top_n=ENGINE_TOP_N_GENEROUS,
                 allowed_moves_limit=DEPTH_SOLVE_OUR_TURN_MOVE_LIMIT if is_our_turn else None,
             )
         finally:
