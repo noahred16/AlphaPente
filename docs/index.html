@@ -15,23 +15,56 @@
   <button id="redo" title="Redo">→</button>
   <button id="refresh" title="Refresh">↻</button>
   <button id="star-btn" title="Save this position">☆</button>
-  <select id="level" title="Search level for newly-queued evaluations">
-    <optgroup label="Heuristic">
-      <option value="VERY_FAST">Very Fast</option>
-      <option value="FAST">Fast</option>
-      <option value="MEDIUM" selected>Medium</option>
-      <option value="DEEP">Deep</option>
-      <option value="MAX">Max</option>
-    </optgroup>
-    <optgroup label="Neural Net">
-      <option value="NN_VERY_FAST">NN Very Fast</option>
-      <option value="NN_FAST">NN Fast</option>
-      <option value="NN_MEDIUM">NN Medium</option>
-      <option value="NN_DEEP">NN Deep</option>
-    </optgroup>
-  </select>
   <button id="depth-search-btn" title="Queue a job that finds the most-promising position to expand down the current best line from here (perspective is whoever's turn it is right now): on our own turn adds only the top few candidate replies, but on the opponent's turn adds every legal reply, since proving we win there means refuting all of them - click again to queue another, one level further">Depth Solve</button>
+  <button id="settings-btn" title="Search settings">⚙</button>
   <span id="queue-count" title="Evaluation jobs dispatched but not yet finished" hidden></span>
+</div>
+
+<div id="settings-dialog">
+<div id="settings-content">
+  <h2>Search Settings</h2>
+
+  <div class="settings-group">
+    <div class="settings-label">Search level</div>
+    <select id="level" title="Search level for newly-queued evaluations">
+      <optgroup label="Heuristic">
+        <option value="VERY_FAST">Very Fast</option>
+        <option value="FAST">Fast</option>
+        <option value="MEDIUM" selected>Medium</option>
+        <option value="DEEP">Deep</option>
+        <option value="MAX">Max</option>
+      </optgroup>
+      <optgroup label="Neural Net">
+        <option value="NN_VERY_FAST">NN Very Fast</option>
+        <option value="NN_FAST">NN Fast</option>
+        <option value="NN_MEDIUM">NN Medium</option>
+        <option value="NN_DEEP">NN Deep</option>
+      </optgroup>
+    </select>
+  </div>
+
+  <div class="settings-group">
+    <div class="settings-label">Candidates (N)</div>
+    <input type="number" id="expand-limit-input" min="1" step="1" value="5"
+           title="How many of a search's own top-ranked candidates count as 'N' below - applies both to a regular search and to Depth Solve's own turn; see the Depth Solve button's own tooltip for why the opponent's turn is never limited by this, regardless of the Expand setting">
+  </div>
+
+  <div class="settings-group">
+    <div class="settings-label">Expand</div>
+    <div class="expand-toggle">
+      <label class="expand-option">
+        <input type="radio" name="expand-mode" id="expand-mode-limit" value="limit" checked>
+        <span>Limit to N</span>
+      </label>
+      <label class="expand-option">
+        <input type="radio" name="expand-mode" id="expand-mode-all" value="all">
+        <span>All nodes</span>
+      </label>
+    </div>
+  </div>
+
+  <button id="settings-close">Close</button>
+</div>
 </div>
 
 <div id="status"></div>

@@ -70,6 +70,7 @@ def test_post_queues_job(monkeypatch):
                 "target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.FAST],
                 "use_nn": SEARCH_LEVEL_USE_NN[SearchLevel.FAST],
                 "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.FAST],
+                "expand_limit": 5,
             },
         )
     ]
@@ -89,6 +90,7 @@ def test_post_queues_job_at_very_fast_level(monkeypatch):
                 "target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.VERY_FAST],
                 "use_nn": SEARCH_LEVEL_USE_NN[SearchLevel.VERY_FAST],
                 "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.VERY_FAST],
+                "expand_limit": 5,
             },
         )
     ]
@@ -108,6 +110,7 @@ def test_post_defaults_to_medium_level(monkeypatch):
                 "target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.MEDIUM],
                 "use_nn": SEARCH_LEVEL_USE_NN[SearchLevel.MEDIUM],
                 "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.MEDIUM],
+                "expand_limit": 5,
             },
         )
     ]
@@ -117,6 +120,36 @@ def test_post_rejects_illegal_move():
     response = client.post("/pente/book", json={"moves": ["K10", "K10"]})
 
     assert response.status_code == 400
+
+
+def test_post_queues_job_with_a_custom_expand_limit(monkeypatch):
+    calls = []
+    monkeypatch.setattr(evaluate_position, "delay", lambda *a, **kw: calls.append((a, kw)) or _FakeAsyncResult())
+
+    response = client.post("/pente/book", json={"moves": ["K10", "L9"], "expandLimit": "12"})
+
+    assert response.status_code == 200
+    assert calls[0][1]["expand_limit"] == 12
+
+
+def test_post_queues_job_with_expand_limit_all(monkeypatch):
+    """The UI's "all" option (see docs/js/book.js's expandLimit) parses to
+    None - see api/tasks/book.py's parse_expand_limit - meaning no cap."""
+    calls = []
+    monkeypatch.setattr(evaluate_position, "delay", lambda *a, **kw: calls.append((a, kw)) or _FakeAsyncResult())
+
+    response = client.post("/pente/book", json={"moves": ["K10", "L9"], "expandLimit": "all"})
+
+    assert response.status_code == 200
+    assert calls[0][1]["expand_limit"] is None
+
+
+def test_post_rejects_an_invalid_expand_limit(monkeypatch):
+    monkeypatch.setattr(evaluate_position, "delay", lambda *a, **kw: pytest.fail("shouldn't queue a job"))
+
+    for bad_value in ["0", "-1", "not-a-number", ""]:
+        response = client.post("/pente/book", json={"moves": ["K10", "L9"], "expandLimit": bad_value})
+        assert response.status_code == 400, f"expandLimit={bad_value!r} should have been rejected"
 
 
 def test_post_depth_search_queues_job(monkeypatch):
@@ -134,6 +167,7 @@ def test_post_depth_search_queues_job(monkeypatch):
                 "target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.FAST],
                 "use_nn": SEARCH_LEVEL_USE_NN[SearchLevel.FAST],
                 "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.FAST],
+                "expand_limit": 5,
             },
         )
     ]
@@ -155,6 +189,7 @@ def test_post_queues_job_at_nn_level(monkeypatch):
                 "target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.NN_FAST],
                 "use_nn": True,
                 "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.NN_FAST],
+                "expand_limit": 5,
             },
         )
     ]
@@ -174,6 +209,7 @@ def test_post_depth_search_queues_job_at_nn_level(monkeypatch):
                 "target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.NN_DEEP],
                 "use_nn": True,
                 "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.NN_DEEP],
+                "expand_limit": 5,
             },
         )
     ]
@@ -181,6 +217,24 @@ def test_post_depth_search_queues_job_at_nn_level(monkeypatch):
 
 def test_post_depth_search_rejects_illegal_move():
     response = client.post("/pente/book/depth-search", json={"moves": ["K10", "K10"]})
+
+    assert response.status_code == 400
+
+
+def test_post_depth_search_queues_job_with_a_custom_expand_limit(monkeypatch):
+    calls = []
+    monkeypatch.setattr(depth_search, "delay", lambda *a, **kw: calls.append((a, kw)) or _FakeAsyncResult())
+
+    response = client.post("/pente/book/depth-search", json={"moves": ["K10"], "expandLimit": "all"})
+
+    assert response.status_code == 200
+    assert calls[0][1]["expand_limit"] is None
+
+
+def test_post_depth_search_rejects_an_invalid_expand_limit(monkeypatch):
+    monkeypatch.setattr(depth_search, "delay", lambda *a, **kw: pytest.fail("shouldn't queue a job"))
+
+    response = client.post("/pente/book/depth-search", json={"moves": ["K10"], "expandLimit": "nope"})
 
     assert response.status_code == 400
 
@@ -225,6 +279,7 @@ def test_get_queues_evaluation_when_position_unseen(reader_db, monkeypatch):
                 "target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.MEDIUM],
                 "use_nn": SEARCH_LEVEL_USE_NN[SearchLevel.MEDIUM],
                 "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.MEDIUM],
+                "expand_limit": 5,
             },
         )
     ]
@@ -270,9 +325,28 @@ def test_get_queues_evaluation_at_the_requested_level(reader_db, monkeypatch):
                 "target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.FAST],
                 "use_nn": SEARCH_LEVEL_USE_NN[SearchLevel.FAST],
                 "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.FAST],
+                "expand_limit": 5,
             },
         )
     ]
+
+
+def test_get_queues_evaluation_with_a_custom_expand_limit(reader_db, monkeypatch):
+    calls = []
+    monkeypatch.setattr(evaluate_position, "delay", lambda *a, **kw: calls.append((a, kw)) or _FakeAsyncResult())
+
+    response = client.get("/pente/book", params={"moves": ["K10", "L9"], "expandLimit": "all"})
+
+    assert response.status_code == 200
+    assert calls[0][1]["expand_limit"] is None
+
+
+def test_get_rejects_an_invalid_expand_limit(reader_db, monkeypatch):
+    monkeypatch.setattr(evaluate_position, "delay", lambda *a, **kw: pytest.fail("shouldn't queue a job"))
+
+    response = client.get("/pente/book", params={"moves": ["K10", "L9"], "expandLimit": "nope"})
+
+    assert response.status_code == 400
 
 
 def test_can_queue_a_followup_move_while_parent_is_still_unresolved(reader_db, monkeypatch):
@@ -298,6 +372,7 @@ def test_can_queue_a_followup_move_while_parent_is_still_unresolved(reader_db, m
         "target_visits": medium_visits,
         "use_nn": SEARCH_LEVEL_USE_NN[SearchLevel.MEDIUM],
         "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.MEDIUM],
+        "expand_limit": 5,
     }
     # "K10" is itself already canonical, so the parent's dispatch is
     # unaffected - but "K10","L9" isn't, so the follow-up dispatches in its
@@ -340,6 +415,7 @@ def test_get_queues_a_bare_entry_left_behind_by_put_allowed_moves(reader_db, mon
                 "target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.MEDIUM],
                 "use_nn": SEARCH_LEVEL_USE_NN[SearchLevel.MEDIUM],
                 "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.MEDIUM],
+                "expand_limit": 5,
             },
         )
     ]
@@ -369,6 +445,7 @@ def test_get_retries_a_failed_entry(reader_db, monkeypatch):
                 "target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.MEDIUM],
                 "use_nn": SEARCH_LEVEL_USE_NN[SearchLevel.MEDIUM],
                 "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.MEDIUM],
+                "expand_limit": 5,
             },
         )
     ]

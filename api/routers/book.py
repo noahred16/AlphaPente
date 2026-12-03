@@ -25,6 +25,7 @@ from api.tasks.book import (
     depth_search,
     estimated_seconds_for,
     evaluate_position,
+    parse_expand_limit,
     set_allowed_moves,
 )
 from api.zobrist import apply_symmetry, canonicalize, compute_canonical_hash
@@ -279,7 +280,11 @@ def _to_book_entry(entry: dict, display_moves: list[str], sym: int) -> BookEntry
 
 
 @router.get("", response_model=BookEntry)
-def get_book_entry(moves: list[MoveStr] = Query(default=[]), level: SearchLevel = SearchLevel.MEDIUM) -> BookEntry:
+def get_book_entry(
+    moves: list[MoveStr] = Query(default=[]),
+    level: SearchLevel = SearchLevel.MEDIUM,
+    expandLimit: str = Query(default="5"),
+) -> BookEntry:
     """Return move evaluation and opening book state for a position.
 
     `moves` can be in any orientation the caller actually played - it's
@@ -288,14 +293,20 @@ def get_book_entry(moves: list[MoveStr] = Query(default=[]), level: SearchLevel 
     position is served from that same canonical entry directly, with no
     separate twin-lookup step needed: there is only ever one entry per
     canonical position. Only when that canonical entry has no result at all
-    does this queue a fresh evaluation (at `level`) and return a
-    freshly-QUEUED entry rather than 404ing. `level` only matters the first
-    time a position is seen - it has no effect once an entry (even a bare,
-    unevaluated one) already exists; re-running an existing position at a
-    deeper level is POST's job.
+    does this queue a fresh evaluation (at `level`/`expandLimit`) and return
+    a freshly-QUEUED entry rather than 404ing. `level`/`expandLimit` only
+    matter the first time a position is seen - they have no effect once an
+    entry (even a bare, unevaluated one) already exists; re-running an
+    existing position at a deeper level (or a different expand setting)
+    is POST's job.
     """
     try:
         canonical_moves, hash_hex, sym = canonicalize(moves)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+    try:
+        expand_limit = parse_expand_limit(expandLimit)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
@@ -317,6 +328,7 @@ def get_book_entry(moves: list[MoveStr] = Query(default=[]), level: SearchLevel 
             target_visits=SEARCH_LEVEL_ITERATIONS[level],
             use_nn=SEARCH_LEVEL_USE_NN[level],
             min_root_visits=SEARCH_LEVEL_MIN_ROOT_VISITS[level],
+            expand_limit=expand_limit,
         )
         entry = {
             **(entry or {}),
@@ -347,11 +359,17 @@ def queue_evaluation(body: EvaluateRequest) -> EvaluateResponse:
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
+    try:
+        expand_limit = parse_expand_limit(body.expandLimit)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
     task = evaluate_position.delay(
         canonical_moves,
         target_visits=SEARCH_LEVEL_ITERATIONS[body.level],
         use_nn=SEARCH_LEVEL_USE_NN[body.level],
         min_root_visits=SEARCH_LEVEL_MIN_ROOT_VISITS[body.level],
+        expand_limit=expand_limit,
     )
     return EvaluateResponse(job_id=task.id, jobStatus=JobStatus.QUEUED)
 
@@ -373,11 +391,17 @@ def queue_depth_search(body: EvaluateRequest) -> EvaluateResponse:
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
+    try:
+        expand_limit = parse_expand_limit(body.expandLimit)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
     task = depth_search.delay(
         canonical_moves,
         target_visits=SEARCH_LEVEL_ITERATIONS[body.level],
         use_nn=SEARCH_LEVEL_USE_NN[body.level],
         min_root_visits=SEARCH_LEVEL_MIN_ROOT_VISITS[body.level],
+        expand_limit=expand_limit,
     )
     return EvaluateResponse(job_id=task.id, jobStatus=JobStatus.QUEUED)
 

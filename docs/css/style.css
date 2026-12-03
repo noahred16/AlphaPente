@@ -60,8 +60,8 @@ h1 {
 }
 
 #settings-btn {
-  font-size: 1.2em;
-  padding: 0.3em 0.6em;
+  font-size: 1.6em;
+  padding: 0.2em 0.5em;
   line-height: 1;
 }
 
@@ -107,6 +107,49 @@ h1 {
 
 .settings-group label {
   white-space: nowrap;
+}
+
+.settings-group select {
+  font-size: 1em;
+  padding: 0.3em 0.5em;
+  border: 1px solid var(--green);
+  border-radius: 4px;
+  background: #fff;
+}
+
+.expand-toggle {
+  display: flex;
+  gap: 0.4em;
+}
+
+.expand-option {
+  display: flex;
+  align-items: center;
+  gap: 0.3em;
+  padding: 0.3em 0.6em;
+  border: 1px solid var(--green);
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.expand-option input[type="radio"] {
+  /* Present for accessibility/keyboard nav, but the pill itself (not a
+     visible radio dot) shows which option is selected - see
+     .expand-option:has(:checked) below. */
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.expand-option:has(:checked) {
+  background: var(--yellow);
+}
+
+#expand-limit-input {
+  width: 3em;
+  border: 1px solid var(--green);
+  border-radius: 4px;
+  text-align: right;
 }
 
 #settings-close {

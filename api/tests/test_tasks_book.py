@@ -100,7 +100,7 @@ def test_evaluate_position_still_finds_five_distinct_candidates_despite_a_symmet
     asked for) - otherwise this test couldn't distinguish the fix from the
     bug it's guarding against."""
     from api.kv_store import get_entry
-    from api.tasks.book import STANDARD_TOP_MOVES_LIMIT
+    from api.tasks.book import DEFAULT_EXPAND_LIMIT
     from api.zobrist import canonicalize
 
     ranked = ["L9", "L11", "K9", "J9", "H9", "G9", "F9"]  # L9/L11: confirmed twins; L9 ranked above L11
@@ -114,8 +114,46 @@ def test_evaluate_position_still_finds_five_distinct_candidates_despite_a_symmet
 
     _, hash_hex, _ = canonicalize(["K10"])
     allowed = get_entry(hash_hex, db=db)["allowedMoves"]
-    assert len(allowed) == STANDARD_TOP_MOVES_LIMIT
+    assert len(allowed) == DEFAULT_EXPAND_LIMIT
     assert "L11" not in allowed  # L9 (ranked higher) is the twin pair's surviving representative
+
+
+def test_evaluate_position_respects_a_custom_expand_limit(db, monkeypatch):
+    """The UI's "Expand" setting (see docs/js/book.js's expandLimit) caps
+    evaluate_position the same way DEFAULT_EXPAND_LIMIT used to, just at
+    whatever value the caller actually passes - not hardcoded to 5."""
+    from api.kv_store import get_entry
+    from api.zobrist import canonicalize
+
+    candidates = [f"A{i}" for i in range(1, 11)]  # 10 distinct, genuinely-empty cells
+    monkeypatch.setattr(
+        "api.tasks.book.run_search", lambda moves, iterations, *a, **kw: _fake_result_with_moves(candidates)
+    )
+
+    evaluate_position(["K10"], target_visits=100, expand_limit=3, db=db)
+
+    _, hash_hex, _ = canonicalize(["K10"])
+    allowed = get_entry(hash_hex, db=db)["allowedMoves"]
+    assert allowed == candidates[:3]
+
+
+def test_evaluate_position_expand_limit_none_means_no_cap(db, monkeypatch):
+    """expand_limit=None is the UI's "all" option - every one of the
+    engine's own reported candidates gets folded into allowedMoves, not
+    just DEFAULT_EXPAND_LIMIT of them."""
+    from api.kv_store import get_entry
+    from api.zobrist import canonicalize
+
+    candidates = [f"A{i}" for i in range(1, 11)]
+    monkeypatch.setattr(
+        "api.tasks.book.run_search", lambda moves, iterations, *a, **kw: _fake_result_with_moves(candidates)
+    )
+
+    evaluate_position(["K10"], target_visits=100, expand_limit=None, db=db)
+
+    _, hash_hex, _ = canonicalize(["K10"])
+    allowed = get_entry(hash_hex, db=db)["allowedMoves"]
+    assert set(allowed) == set(candidates)
 
 
 def test_evaluate_position_unregisters_from_the_queue_when_done(db):
@@ -350,11 +388,11 @@ def _fake_result_with_moves(moves: list[str]) -> dict:
 def test_depth_search_only_adds_the_top_few_candidates_on_our_own_turn(db, monkeypatch):
     """Our own turn is an OR-node for the proof this button is building
     (see depth_search's own docstring) - proving we win only ever needs one
-    reply that works, so only DEPTH_SOLVE_OUR_TURN_MOVE_LIMIT of the
+    reply that works, so only DEFAULT_EXPAND_LIMIT of the
     engine's own ranked candidates get added to the leaf's allowedMoves,
     even though the (faked) engine reported far more than that."""
     from api.kv_store import get_entry
-    from api.tasks.book import DEPTH_SOLVE_OUR_TURN_MOVE_LIMIT
+    from api.tasks.book import DEFAULT_EXPAND_LIMIT
     from api.zobrist import canonicalize
 
     candidates = [f"A{i}" for i in range(1, 11)]  # 10 distinct, genuinely-empty cells
@@ -366,8 +404,50 @@ def test_depth_search_only_adds_the_top_few_candidates_on_our_own_turn(db, monke
 
     _, hash_hex, _ = canonicalize(["K10"])
     allowed = get_entry(hash_hex, db=db)["allowedMoves"]
-    assert len(allowed) == DEPTH_SOLVE_OUR_TURN_MOVE_LIMIT
-    assert allowed == candidates[:DEPTH_SOLVE_OUR_TURN_MOVE_LIMIT]
+    assert len(allowed) == DEFAULT_EXPAND_LIMIT
+    assert allowed == candidates[:DEFAULT_EXPAND_LIMIT]
+
+
+def test_depth_search_respects_a_custom_expand_limit_on_our_own_turn(db, monkeypatch):
+    """Same UI "Expand" setting as evaluate_position's own
+    test_evaluate_position_respects_a_custom_expand_limit - on our own
+    turn (the OR-node case), depth_search's cap follows whatever
+    expand_limit the caller passes, not a hardcoded DEFAULT_EXPAND_LIMIT."""
+    from api.kv_store import get_entry
+    from api.zobrist import canonicalize
+
+    candidates = [f"A{i}" for i in range(1, 11)]
+    monkeypatch.setattr(
+        "api.tasks.book.run_search", lambda moves, iterations, *a, **kw: _fake_result_with_moves(candidates)
+    )
+
+    depth_search(["K10"], target_visits=100, expand_limit=3, db=db)
+
+    _, hash_hex, _ = canonicalize(["K10"])
+    allowed = get_entry(hash_hex, db=db)["allowedMoves"]
+    assert allowed == candidates[:3]
+
+
+def test_depth_search_expand_limit_does_not_narrow_the_opponents_turn(db, monkeypatch):
+    """The opponent's turn is an AND-node - proving we win needs every
+    reply refuted, a soundness requirement the UI's "Expand" setting isn't
+    allowed to narrow (see depth_search's own docstring): passing a small
+    expand_limit must still add every one of the engine's reported
+    candidates once it's the opponent's turn, exactly like the default."""
+    from api.kv_store import get_entry
+    from api.zobrist import canonicalize
+
+    candidates = [f"A{i}" for i in range(1, 11)]
+    monkeypatch.setattr(
+        "api.tasks.book.run_search", lambda moves, iterations, *a, **kw: _fake_result_with_moves(candidates)
+    )
+
+    depth_search(["K10"], target_visits=100, expand_limit=1, db=db)  # seeds the root (our turn)
+    depth_search(["K10"], target_visits=100, expand_limit=1, db=db)  # walks to the opponent's turn
+
+    _, hash_hex, _ = canonicalize(["K10"] + candidates[:1])  # the one child our-turn call actually expanded
+    allowed = get_entry(hash_hex, db=db)["allowedMoves"]
+    assert set(allowed) == set(candidates)  # every reply, not just 1
 
 
 def test_depth_search_still_finds_five_distinct_candidates_despite_a_symmetric_collision(db, monkeypatch):
@@ -390,7 +470,7 @@ def test_depth_search_still_finds_five_distinct_candidates_despite_a_symmetric_c
     the same 5 distinct moves, since dedupe_symmetric_moves alone doesn't
     care what top_n was requested."""
     from api.kv_store import get_entry
-    from api.tasks.book import DEPTH_SOLVE_OUR_TURN_MOVE_LIMIT
+    from api.tasks.book import DEFAULT_EXPAND_LIMIT
     from api.zobrist import canonicalize
 
     ranked = ["L9", "L11", "K9", "J9", "H9", "G9", "F9"]  # L9/L11: confirmed twins; L9 ranked above L11
@@ -404,7 +484,7 @@ def test_depth_search_still_finds_five_distinct_candidates_despite_a_symmetric_c
 
     _, hash_hex, _ = canonicalize(["K10"])
     allowed = get_entry(hash_hex, db=db)["allowedMoves"]
-    assert len(allowed) == DEPTH_SOLVE_OUR_TURN_MOVE_LIMIT
+    assert len(allowed) == DEFAULT_EXPAND_LIMIT
     assert "L11" not in allowed  # L9 (ranked higher) is the twin pair's surviving representative
 
 

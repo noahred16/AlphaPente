@@ -197,6 +197,14 @@ class QueueResponse(BaseModel):
 class EvaluateRequest(BaseModel):
     moves: list[MoveStr]
     level: SearchLevel = SearchLevel.MEDIUM
+    # A digit string ("5", "12", ...) or the literal "all" - see
+    # api/tasks/book.py's parse_expand_limit for what this actually
+    # becomes (an int, or None for "all") and DEFAULT_EXPAND_LIMIT for why
+    # "5" is the default here too. A plain str, not an int|None, so the
+    # router can validate it with the exact same parse_expand_limit GET's
+    # own query param uses, rather than two different representations of
+    # the same setting needing two different validations.
+    expandLimit: str = "5"
 
 
 class EvaluateResponse(BaseModel):

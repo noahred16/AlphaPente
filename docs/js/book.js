@@ -14,6 +14,7 @@ const POLL_INTERVAL_MS = 15000;
 const QUEUED_STORAGE_KEY = 'pente-book-queued-moves';
 const DEEPENING_STORAGE_KEY = 'pente-book-deepening-moves';
 const LEVEL_STORAGE_KEY = 'pente-book-search-level';
+const EXPAND_LIMIT_STORAGE_KEY = 'pente-book-expand-limit';
 const STARRED_STORAGE_KEY = 'pente-book-starred-games';
 
 // Mirrors api/tasks/book.py's SEARCH_LEVEL_ITERATIONS exactly (same hardcoded
@@ -74,6 +75,12 @@ const undoBtn = document.getElementById('undo');
 const redoBtn = document.getElementById('redo');
 const refreshBtn = document.getElementById('refresh');
 const levelSelect = document.getElementById('level');
+const settingsBtn = document.getElementById('settings-btn');
+const settingsDialog = document.getElementById('settings-dialog');
+const settingsCloseBtn = document.getElementById('settings-close');
+const expandModeLimitRadio = document.getElementById('expand-mode-limit');
+const expandModeAllRadio = document.getElementById('expand-mode-all');
+const expandLimitInput = document.getElementById('expand-limit-input');
 const depthSearchBtn = document.getElementById('depth-search-btn');
 const queueCountEl = document.getElementById('queue-count');
 const queueSummaryEl = document.getElementById('queue-summary');
@@ -112,6 +119,55 @@ levelSelect.addEventListener('change', () => {
 
 function currentLevel() {
   return levelSelect.value;
+}
+
+settingsBtn.addEventListener('click', () => settingsDialog.classList.add('open'));
+settingsCloseBtn.addEventListener('click', () => settingsDialog.classList.remove('open'));
+
+// The "Expand" setting (api/tasks/book.py's parse_expand_limit): how many of
+// a search's own ranked candidates to fold into allowedMoves, or "all" for
+// no cap - see currentExpandLimit for the wire format this becomes. Typing
+// into the number box implicitly selects the "limit" radio (rather than
+// requiring a separate click on it first), since that's the only mode the
+// box actually means anything in.
+try {
+  const saved = localStorage.getItem(EXPAND_LIMIT_STORAGE_KEY);
+  if (saved === 'all') {
+    expandModeAllRadio.checked = true;
+  } else if (saved && Number.isInteger(+saved) && +saved >= 1) {
+    expandModeLimitRadio.checked = true;
+    expandLimitInput.value = saved;
+  }
+} catch (e) {
+  // ignore - purely a convenience, not a source of truth
+}
+
+function saveExpandLimitSetting() {
+  try {
+    localStorage.setItem(EXPAND_LIMIT_STORAGE_KEY, currentExpandLimit());
+  } catch (e) {
+    // ignore
+  }
+}
+
+expandModeLimitRadio.addEventListener('change', saveExpandLimitSetting);
+expandModeAllRadio.addEventListener('change', saveExpandLimitSetting);
+expandLimitInput.addEventListener('focus', () => {
+  expandModeLimitRadio.checked = true;
+});
+expandLimitInput.addEventListener('input', () => {
+  expandModeLimitRadio.checked = true;
+  saveExpandLimitSetting();
+});
+
+// The wire format api/schemas/book.py's EvaluateRequest.expandLimit (and
+// GET's own expandLimit query param) expect: a positive digit string, or the
+// literal "all" - see api/tasks/book.py's parse_expand_limit for what each
+// becomes server-side.
+function currentExpandLimit() {
+  if (expandModeAllRadio.checked) return 'all';
+  const n = Math.max(1, Math.round(expandLimitInput.valueAsNumber) || 1);
+  return String(n);
 }
 
 // Reverse-lookup a stored targetVisits back into its level name for display -
@@ -329,6 +385,7 @@ async function fetchBookEntry(moves) {
   // get_book_entry's docstring) - re-evaluating an already-searched position
   // deeper is queueEvaluation's job, not GET's.
   params.set('level', currentLevel());
+  params.set('expandLimit', currentExpandLimit());
   const res = await fetch(`${API_BASE}/pente/book?${params}`);
   if (!res.ok) throw new Error(`GET /pente/book failed: ${res.status}`);
   return res.json();
@@ -338,7 +395,7 @@ async function queueEvaluation(moves) {
   const res = await fetch(`${API_BASE}/pente/book`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ moves, level: currentLevel() }),
+    body: JSON.stringify({ moves, level: currentLevel(), expandLimit: currentExpandLimit() }),
   });
   if (!res.ok) throw new Error(`POST /pente/book failed: ${res.status}`);
   return res.json();
@@ -354,7 +411,7 @@ async function queueDepthSearch(moves, level) {
   const res = await fetch(`${API_BASE}/pente/book/depth-search`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ moves, level }),
+    body: JSON.stringify({ moves, level, expandLimit: currentExpandLimit() }),
   });
   if (!res.ok) throw new Error(`POST /pente/book/depth-search failed: ${res.status}`);
   return res.json();

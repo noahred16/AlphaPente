@@ -163,26 +163,47 @@ _search_semaphore = threading.Semaphore(1)
 # topN/isElevated).
 #
 # This matters even for a cap as small as evaluate_position's own
-# STANDARD_TOP_MOVES_LIMIT below: a position's board symmetry can make two
-# of its genuinely top-ranked moves (e.g. mirror-image replies) collapse
-# into the same canonical child once dedupe_symmetric_moves runs. Asking
-# the engine for only 5 (or whatever the intended cap is) to begin with
-# would let that collision silently shrink "the top 5" to 4 or fewer,
-# instead of the cap ever having a real top 5 *distinct* candidates to
-# choose from in the first place.
+# expand_limit (default DEFAULT_EXPAND_LIMIT) below: a position's board
+# symmetry can make two of its genuinely top-ranked moves (e.g.
+# mirror-image replies) collapse into the same canonical child once
+# dedupe_symmetric_moves runs. Asking the engine for only 5 (or whatever
+# the intended cap is) to begin with would let that collision silently
+# shrink "the top 5" to 4 or fewer, instead of the cap ever having a real
+# top 5 *distinct* candidates to choose from in the first place.
 ENGINE_TOP_N_GENEROUS = 400
 
-# evaluate_position's own display/allowedMoves cap (see _search_and_save's
-# topmoves_limit) - the engine's own previous default, preserved here now
-# that the engine itself is always asked generously (ENGINE_TOP_N_GENEROUS)
-# instead of relying on its own default to do this capping job.
-STANDARD_TOP_MOVES_LIMIT = 5
+# The UI's "Expand" setting (see docs/js/book.js's expandLimit): how many
+# of a search's own ranked candidates to fold into allowedMoves, or "all"
+# (-> None) for no cap at all. Used as:
+#   - evaluate_position's own display/allowedMoves cap (see
+#     _search_and_save's topmoves_limit directly).
+#   - depth_search's cap on an OR-node (our own turn) leaf specifically -
+#     see its own docstring for why an AND-node (the opponent's turn)
+#     always ignores this and expands every legal reply regardless:
+#     that's a soundness requirement of the proof, not a style choice this
+#     setting should be able to narrow.
+# DEFAULT_EXPAND_LIMIT (5) is both callers' own default when a caller
+# doesn't pass expand_limit at all (e.g. a direct test call) - the same
+# number this used to be hardcoded to before it became configurable.
+DEFAULT_EXPAND_LIMIT = 5
 
-# depth_search's own "Depth Solve" leaf-expansion knob (see its docstring):
-# an OR-node (our own turn - proving a win only ever needs *one* good reply)
-# gets at most this many new candidates; an AND-node (the opponent's turn -
-# proving a win needs *every* reply refuted) gets every legal one.
-DEPTH_SOLVE_OUR_TURN_MOVE_LIMIT = 5
+
+def parse_expand_limit(value: str) -> int | None:
+    """Parses the UI's "Expand" setting - a plain digit string (e.g. "5"),
+    meaning cap expansion to that many candidates, or the literal string
+    "all", meaning no cap - into what evaluate_position/depth_search
+    actually take for their own expand_limit: a positive int, or None for
+    "no cap". Raises ValueError (same as a bad int() call would) on
+    anything else - an empty string, a non-integer, zero, or negative - so
+    a router can catch it the same way it already catches canonicalize's
+    own ValueError and turn it into a 400.
+    """
+    if value == "all":
+        return None
+    parsed = int(value)
+    if parsed < 1:
+        raise ValueError(f"expand limit must be a positive integer or 'all', got {value!r}")
+    return parsed
 
 
 class SearchTimedOutError(RuntimeError):
@@ -259,10 +280,11 @@ def _search_and_save(
       isElevated.)
     - `topmoves_limit` then caps how many of those reported-and-deduped
       moves actually end up in result["topMoves"] itself (and so in
-      whatever's persisted/returned) - evaluate_position passes
-      STANDARD_TOP_MOVES_LIMIT (preserving its old "engine's top 5"
-      display size, just no longer vulnerable to a dedup collision
-      shrinking it). depth_search leaves this None: an AND-node leaf's
+      whatever's persisted/returned) - evaluate_position passes its own
+      `expand_limit` (the UI's "Expand" setting, see its own docstring),
+      preserving the old fixed "engine's top 5" display size as that
+      setting's own default, just no longer vulnerable to a dedup
+      collision shrinking it. depth_search leaves this None: an AND-node leaf's
       every-legal-reply requirement, and an OR-node leaf's own desire to
       keep every elevated candidate visible even outside its
       allowedMoves, both want the full deduped list kept here.
@@ -340,6 +362,7 @@ def evaluate_position(
     db: Rdict | None = None,
     use_nn: bool = False,
     min_root_visits: int = 0,
+    expand_limit: int | None = DEFAULT_EXPAND_LIMIT,
 ) -> dict:
     """Run MCTS evaluation on a position and persist the result in book_db.
     Only one evaluate_position actually searches at a time - see
@@ -362,13 +385,21 @@ def evaluate_position(
     and so the window for yet another duplicate even wider.
 
     Asks the engine generously (ENGINE_TOP_N_GENEROUS) and caps the result
-    back down to STANDARD_TOP_MOVES_LIMIT only *after* deduping symmetric
-    duplicates - see _search_and_save's own docstring and
-    ENGINE_TOP_N_GENEROUS's comment. Without this, a position with any
-    board symmetry (the forced center opening, say) could have two of its
-    genuinely top-ranked replies collapse into the same canonical child,
-    silently shrinking what's supposed to be a real "top 5" down to 4 or
-    fewer distinct options instead of backfilling the next-best one.
+    back down to `expand_limit` only *after* deduping symmetric duplicates
+    - see _search_and_save's own docstring and ENGINE_TOP_N_GENEROUS's
+    comment. Without this, a position with any board symmetry (the forced
+    center opening, say) could have two of its genuinely top-ranked
+    replies collapse into the same canonical child, silently shrinking
+    what's supposed to be a real "top N" down to N-1 or fewer distinct
+    options instead of backfilling the next-best one.
+
+    `expand_limit` is the UI's own "Expand" setting (see
+    docs/js/book.js's expandLimit) - None means no cap at all (every
+    elevated candidate the engine reports - see ParallelMCTS::toJSON's own
+    isElevated), same meaning it already has in _search_and_save/
+    depth_search. Defaults to DEFAULT_EXPAND_LIMIT, same as before this
+    was configurable, for a caller (e.g. a direct test call) that doesn't
+    pass one at all.
 
     `db` is a test-only escape hatch (defaults to the real book_db) - it
     isn't JSON-serializable, so never pass it through .delay()/apply_async();
@@ -395,7 +426,7 @@ def evaluate_position(
                 use_nn=use_nn,
                 min_root_visits=min_root_visits,
                 top_n=ENGINE_TOP_N_GENEROUS,
-                topmoves_limit=STANDARD_TOP_MOVES_LIMIT,
+                topmoves_limit=expand_limit,
             )
         finally:
             _search_semaphore.release()
@@ -410,6 +441,7 @@ def depth_search(
     db: Rdict | None = None,
     use_nn: bool = False,
     min_root_visits: int = 0,
+    expand_limit: int | None = DEFAULT_EXPAND_LIMIT,
 ) -> dict:
     """The book UI's "Depth Solve" button. Find the most-promising position
     reachable from `moves` by repeatedly following the book's own current
@@ -428,19 +460,26 @@ def depth_search(
     see kv_store.compute_book_solved_status/combine_child_statuses for why
     the two sides need different treatment here:
       - Our own turn is an OR-node: proving *we* win only ever needs one
-        reply that works, so only the top DEPTH_SOLVE_OUR_TURN_MOVE_LIMIT
-        candidates get added (via _search_and_save's allowed_moves_limit).
-        This is a deliberate, *unsound* narrowing for the other direction,
+        reply that works, so only the top `expand_limit` candidates get
+        added (via _search_and_save's allowed_moves_limit) - the UI's own
+        "Expand" setting (see evaluate_position's own docstring), same
+        meaning and same DEFAULT_EXPAND_LIMIT default. None (the UI's
+        "all" option) removes the narrowing below entirely. Capping here
+        is a deliberate, *unsound* narrowing for the other direction,
         though - if every one of those candidates turns out lost,
         propagate_book_status will conclude this node (and everything
-        above it) is a proven loss, even though some untried 6th move
+        above it) is a proven loss, even though some untried next move
         might actually have won. That's a known, accepted limitation (same
         as the rest of this book's curation model): fix a wrongly-declared
         loss by hand, via PUT /allowed-moves, same as any other move the
         engine didn't rank highly enough to surface on its own.
       - The opponent's turn is an AND-node: proving *we* win here needs
         every one of their replies refuted, so no cap is applied at all
-        (allowed_moves_limit=None) - every legal reply gets added.
+        (allowed_moves_limit=None) regardless of `expand_limit` - every
+        legal reply gets added. Unlike the OR side, this isn't a style
+        choice the UI's setting should be able to narrow: skipping a
+        refutation here would make the resulting WIN claim unsound, not
+        just a different curation tradeoff.
 
     Either way, ENGINE_TOP_N_GENEROUS (run_search's own top_n) is requested
     regardless of whose turn it is - not just for the AND case.
@@ -501,7 +540,7 @@ def depth_search(
                 use_nn=use_nn,
                 min_root_visits=min_root_visits,
                 top_n=ENGINE_TOP_N_GENEROUS,
-                allowed_moves_limit=DEPTH_SOLVE_OUR_TURN_MOVE_LIMIT if is_our_turn else None,
+                allowed_moves_limit=expand_limit if is_our_turn else None,
             )
         finally:
             _search_semaphore.release()
