@@ -15,6 +15,7 @@ const QUEUED_STORAGE_KEY = 'pente-book-queued-moves';
 const DEEPENING_STORAGE_KEY = 'pente-book-deepening-moves';
 const LEVEL_STORAGE_KEY = 'pente-book-search-level';
 const EXPAND_LIMIT_STORAGE_KEY = 'pente-book-expand-limit';
+const TACTICAL_HINTS_STORAGE_KEY = 'pente-book-tactical-hints';
 const STARRED_STORAGE_KEY = 'pente-book-starred-games';
 
 // Mirrors api/tasks/book.py's SEARCH_LEVEL_ITERATIONS exactly (same hardcoded
@@ -81,6 +82,7 @@ const settingsCloseBtn = document.getElementById('settings-close');
 const expandModeLimitRadio = document.getElementById('expand-mode-limit');
 const expandModeAllRadio = document.getElementById('expand-mode-all');
 const expandLimitInput = document.getElementById('expand-limit-input');
+const tacticalHintsToggle = document.getElementById('tactical-hints-toggle');
 const depthSearchBtn = document.getElementById('depth-search-btn');
 const queueCountEl = document.getElementById('queue-count');
 const queueSummaryEl = document.getElementById('queue-summary');
@@ -168,6 +170,29 @@ function currentExpandLimit() {
   if (expandModeAllRadio.checked) return 'all';
   const n = Math.max(1, Math.round(expandLimitInput.valueAsNumber) || 1);
   return String(n);
+}
+
+// Feature flag for the tactical pattern highlighting (see its own section
+// below) - a pure display preference, so it's checked straight off the
+// checkbox each time rather than threaded through render()'s call chain.
+try {
+  const saved = localStorage.getItem(TACTICAL_HINTS_STORAGE_KEY);
+  if (saved != null) tacticalHintsToggle.checked = saved === 'true';
+} catch (e) {
+  // ignore - purely a convenience, not a source of truth
+}
+
+tacticalHintsToggle.addEventListener('change', () => {
+  try {
+    localStorage.setItem(TACTICAL_HINTS_STORAGE_KEY, String(tacticalHintsToggle.checked));
+  } catch (e) {
+    // ignore
+  }
+  renderBoard(); // live - no need to wait for the dialog to close or the next fetch
+});
+
+function tacticalHintsEnabled() {
+  return tacticalHintsToggle.checked;
 }
 
 // Reverse-lookup a stored targetVisits back into its level name for display -
@@ -1044,9 +1069,12 @@ function renderBoard() {
         const stone = document.createElement('div');
         stone.className = 'stone ' + displayColor(stoneVal).toLowerCase();
         cell.appendChild(stone);
-      } else {
+      } else if (tacticalHintsEnabled()) {
         // Tactical pattern highlighting (see its own section above) - every
-        // empty cell, not just ones the book has ever expanded onto.
+        // empty cell, not just ones the book has ever expanded onto. Gated
+        // on the settings toggle rather than skipped upstream, since it's a
+        // pure display preference - the underlying computation never
+        // depends on anything this flag would need to short-circuit for.
         const shadow = tacticalHighlightShadow(x, y, mover);
         if (shadow) cell.style.boxShadow = shadow;
       }
@@ -1295,14 +1323,14 @@ function renderMovesTable() {
     // sharing this one.
     if (!pending && m.status === 'UNSOLVED') {
       if (state === 'expanded') {
-        // Suppressed once already requeued (see deepeningMoves) - or once
-        // the worker's actually picked it up (childInProgress, the raw
+        // No button at all once already requeued (see deepeningMoves) - or
+        // once the worker's actually picked it up (childInProgress, the raw
         // signal `expanded` itself deliberately masks - see
         // expanded_state's docstring) - so it can't be double-clicked while
-        // the new result is still in flight.
-        if (deepeningMoves.has(queueKey(m.move)) || m.childInProgress) {
-          actionsCell.appendChild(document.createTextNode('requeued… '));
-        } else {
+        // the new result is still in flight. DB Val's own "TBD" already
+        // covers signaling that to the viewer, so this is silent rather
+        // than adding its own label here too.
+        if (!awaitingChildResult) {
           const label = rerunLabel(m.childTargetVisits, m.childUsedNN);
           if (label) {
             const btn = document.createElement('button');
