@@ -486,6 +486,39 @@ def can_deepen_entry(entry: dict, target_visits: int | None, use_nn: bool) -> bo
     return target_visits > (entry.get("targetVisits") or 0)
 
 
+def _unvisited_candidate(entry: dict, db: Rdict) -> str | None:
+    """A candidate move of `entry` (allowedMoves if set, else its topMoves -
+    same fallback compute_book_best_move/compute_book_solved_status use)
+    that's never actually had a search run on it: no entry at all, or a
+    bare add_parent_edge stub with no result - or None if every candidate
+    has at least one. Returns the first such move found, in candidate-list
+    order; there's no ranking among them since, by definition, none of them
+    has a value to rank by.
+
+    This is exactly the set of moves compute_book_best_move's rank_key will
+    never select (a missing value always sorts after a known one, win or
+    lose) - which matters because a human-curated allowedMoves entry isn't
+    filtered against topMoves (see compute_book_solved_status's docstring):
+    someone can force in a move the engine's own search never ranked highly
+    enough to report, and that move then sits with no entry/result of its
+    own at all. compute_book_solved_status's combine_child_statuses treats
+    any UNSOLVED child as blocking proof outright, so a never-searched
+    candidate like this permanently blocks its parent from ever resolving -
+    it has to get a real search eventually, even though it'll never win
+    compute_book_best_move's own ranking on its way to getting one. See
+    find_deepest_promising_leaf's use of this.
+    """
+    result = entry.get("result")
+    allowed = entry.get("allowedMoves")
+    candidate_moves = allowed if allowed is not None else ([m["move"] for m in result["topMoves"]] if result else [])
+    for move in candidate_moves:
+        _, child_hash, _ = canonicalize(entry["moves"] + [move])
+        child = get_entry(child_hash, db=db)
+        if child is None or child.get("result") is None:
+            return move
+    return None
+
+
 def find_deepest_promising_leaf(
     moves: list[str], db: Rdict, target_visits: int | None = None, use_nn: bool = False
 ) -> list[str]:
@@ -512,6 +545,24 @@ def find_deepest_promising_leaf(
     Either way, that position is the real next thing worth running a real
     search on. Returns `moves`' own canonical form unchanged if it already
     qualifies on either count.
+
+    One exception to "repeatedly stepping into the current best-known
+    move": only when `target_visits` is given (a real "Depth Solve" click,
+    never the frontier-only default) and the best move's own child has
+    already been searched to at least that selection's depth/evaluator
+    (can_deepen_entry on it is False) - i.e. there's nothing left to gain by
+    pushing that specific line any deeper right now - this checks the
+    current position for an _unvisited_candidate (typically a manually
+    added allowedMove the engine's own search never ranked, so it never
+    wins compute_book_best_move's own comparison) and steps into that
+    instead. Without this, such a move would sit forever: every step here
+    always prefers the best-known move over an unvisited one, so a sibling
+    that can never BE the best-known move - lacking any value to rank by -
+    would never get walked into no matter how many times this runs, even
+    though it permanently blocks its parent's own proof (see
+    _unvisited_candidate's docstring). This still gives the best-known line
+    full priority - an unvisited sibling is only ever picked up once that
+    line is already mature at the current selection, i.e. last, not first.
 
     Re-canonicalizes at every step (see canonicalize()'s docstring on why a
     canonical prefix plus one more real move isn't itself guaranteed
@@ -548,6 +599,18 @@ def find_deepest_promising_leaf(
         best_move, _ = compute_book_best_move(entry, db=db)
         if best_move is None:
             return canonical_moves
+
+        if target_visits is not None:
+            _, best_child_hash, _ = canonicalize(canonical_moves + [best_move])
+            best_child = get_entry(best_child_hash, db=db)
+            best_line_is_mature = best_child is not None and best_child.get("result") is not None and (
+                not can_deepen_entry(best_child, target_visits=target_visits, use_nn=use_nn)
+            )
+            if best_line_is_mature:
+                fallback_move = _unvisited_candidate(entry, db=db)
+                if fallback_move is not None:
+                    current_moves = canonical_moves + [fallback_move]
+                    continue
 
         current_moves = canonical_moves + [best_move]
 

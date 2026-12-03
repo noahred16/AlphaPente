@@ -439,6 +439,40 @@ def test_find_deepest_promising_leaf_keeps_descending_past_a_node_the_selection_
     assert leaf == _descend(moves, "L9")
 
 
+def test_find_deepest_promising_leaf_falls_back_to_an_unvisited_sibling_once_the_best_line_is_mature(db):
+    """A manually-added allowedMove the engine's own search never ranked (so
+    it has no value to compare by) would never win compute_book_best_move's
+    own ranking, so a pure best-move walk would just keep pushing the
+    engine's actual best reply deeper forever and never reach it - but an
+    unsearched sibling like this permanently blocks compute_book_solved_
+    status's own proof (any UNSOLVED child blocks combine_child_statuses
+    outright), so it has to get searched eventually. Once the best reply's
+    own line is no longer deepenable at the current selection (nothing left
+    to gain by pushing it further right now), the walk should pick up that
+    neglected sibling instead of continuing past it."""
+    moves = ["K10"]
+    kv_store.save_entry(
+        moves,
+        result={"solvedStatus": "UNSOLVED", "topMoves": [{"move": "L9", "status": "UNSOLVED", "avgValue": 0.9}]},
+        allowed_moves=["L9", "L8"],  # L8: forced in by hand, never found by the engine's own search
+        target_visits=100,
+        used_nn=False,
+        db=db,
+    )
+    kv_store.save_entry(
+        _descend(moves, "L9"),
+        result={"solvedStatus": "UNSOLVED", "topMoves": [{"move": "M7", "status": "UNSOLVED", "avgValue": 0.5}]},
+        target_visits=100,
+        used_nn=False,
+        db=db,
+    )
+    # L8 itself has no entry at all - never independently searched, never in any topMoves.
+
+    leaf = kv_store.find_deepest_promising_leaf(moves, db=db, target_visits=100, use_nn=False)
+
+    assert leaf == _descend(moves, "L8")
+
+
 # ─── can_deepen_entry: whether a selection would improve on an existing result ─
 
 
