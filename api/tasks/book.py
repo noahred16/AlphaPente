@@ -283,7 +283,19 @@ def _search_and_save(
     engine_moves = [m["move"] for m in result["topMoves"]]
     if allowed_moves_limit is not None:
         engine_moves = engine_moves[:allowed_moves_limit]
-    merged_allowed = dedupe_symmetric_allowed_moves(moves, [*existing_allowed, *engine_moves])
+    # engine_moves first: dedupe_symmetric_allowed_moves keeps whichever
+    # label it sees first per canonical child, and the engine has no
+    # symmetry awareness of its own (see dedupe_symmetric_moves above) - a
+    # fresh search can land on a different literal label than an older one
+    # already sitting in existing_allowed for that exact same logical
+    # move. Putting existing_allowed first would let that stale label win
+    # forever: isAllowed would stay pinned to the old label (frozen at
+    # whatever stats, or lack of them, it had when first added) while the
+    # new search's real, current stats sit on a label that never shows as
+    # allowed. existing_allowed is still fully preserved afterward for
+    # every move this search didn't rediscover - this only changes which
+    # literal label wins when both sides name the same canonical child.
+    merged_allowed = dedupe_symmetric_allowed_moves(moves, [*engine_moves, *existing_allowed])
 
     hash_hex = save_entry(moves, job_status=JobStatus.IDLE.value, result=result, allowed_moves=merged_allowed, db=db)
 

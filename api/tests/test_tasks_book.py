@@ -566,7 +566,16 @@ def test_evaluate_position_merges_own_top_moves_into_allowed_moves(db):
     stayed permanently unapproved (isAllowed: false in the API response)
     unless someone clicked each one by hand. A move the engine itself found
     and ranked should count as allowed by default; opting one out is a
-    separate, later PUT that removes it."""
+    separate, later PUT that removes it.
+
+    Checks canonical-hash coverage, not literal label survival: "L9" and one
+    of the engine's own candidates can genuinely be the same logical reply
+    from this fully-symmetric opening (the engine has no symmetry awareness
+    of its own - see kv_store.dedupe_symmetric_moves), and when that happens
+    the engine's own fresh label wins the literal slot (see
+    test_evaluate_position_prefers_a_fresh_engine_label_over_a_stale_symmetric_one)
+    - "L9" surviving as *that* logical position stays allowed is the actual
+    guarantee, not the exact string "L9"."""
     moves = ["K10"]
     set_allowed_moves(moves, ["L9"], db=db)  # ad hoc, before any evaluation
 
@@ -577,15 +586,38 @@ def test_evaluate_position_merges_own_top_moves_into_allowed_moves(db):
     from api.zobrist import canonicalize
 
     entry = get_entry(canonicalize(moves)[1], db=db)
-    assert "L9" in entry["allowedMoves"]  # the ad-hoc move survives
-    # Every engine-found move is allowed too - either literally, or (the
-    # engine has no symmetry awareness - see kv_store.dedupe_symmetric_moves)
-    # via a board-symmetric twin of it that's already present. "L9" and one
-    # of the engine's own candidates can genuinely be the same logical reply
-    # from this fully-symmetric opening.
     allowed_child_hashes = {canonicalize(moves + [a])[1] for a in entry["allowedMoves"]}
+    assert canonicalize(moves + ["L9"])[1] in allowed_child_hashes  # the ad-hoc move's position survives
+    # Every engine-found move is allowed too, same reasoning.
     for move in engine_moves:
         assert canonicalize(moves + [move])[1] in allowed_child_hashes
+
+
+def test_evaluate_position_prefers_a_fresh_engine_label_over_a_stale_symmetric_one(db, monkeypatch):
+    """Real bug this reproduces: K10/J10 and K10/K9 are confirmed board-
+    symmetric twins (same canonical child - see test_zobrist.py's own
+    confirmation of similar pairs). allowedMoves already had "K9" from an
+    earlier approval/search; a fresh search's own topMoves reports the very
+    same logical move under the literal label "J10" instead - engines have
+    no symmetry awareness of their own (see dedupe_symmetric_moves). Before
+    the fix, merging existing_allowed ahead of engine_moves let the stale
+    "K9" label win forever: the API would report "K9" as isAllowed (with
+    whatever stale/absent stats it had when first added) while "J10" - the
+    fresh search's real, current result - stayed isAllowed: false and
+    invisible to the frontend's moves table. The fresh label must win."""
+    from api.kv_store import get_entry
+    from api.zobrist import canonicalize
+
+    moves = ["K10"]
+    set_allowed_moves(moves, ["K9"], db=db)  # stale: from some earlier search/approval
+
+    monkeypatch.setattr(
+        "api.tasks.book.run_search", lambda moves, iterations, *a, **kw: _fake_result_with_moves(["J10"])
+    )
+    evaluate_position(moves, target_visits=100, db=db)
+
+    entry = get_entry(canonicalize(moves)[1], db=db)
+    assert entry["allowedMoves"] == ["J10"]  # the fresh label, not the stale "K9"
 
 
 def test_set_allowed_moves_then_evaluate_merges_engine_moves_into_updated_set(db):
