@@ -728,6 +728,241 @@ function replayHistory() {
   }
 }
 
+// --- Tactical pattern highlighting: which empty cells are worth a glance
+// for the side to move, computed live from the actual board rather than
+// from any engine-reported prior (a flat heuristic score shared by nearly
+// every "boring" move - see git history for the baseline-prior darkening
+// this replaced). Applies to every empty cell on the board, regardless of
+// whether the book ever expanded a search node onto it. Mirrors the
+// pattern checks in PenteGame::evaluateMove (src/PenteGame.cpp) for the
+// three shapes worth noticing, each counted for *both* sides: open threes
+// (createOpenThreeCount/blockOpenThreeCount), four threats
+// (createFiveThreatCount/blockFiveThreatCount - named there for the
+// five-in-a-row they threaten, not the four stones already down), and
+// captures/capture defense (captureCount/blockCaptureCount - already both
+// sides in one function, see wouldCaptureOrDefend). Deliberately leaves
+// out an outright immediate win (5+ already in line, for either side) -
+// not one of the three shapes asked for, and this is a glance aid, not a
+// replacement for the real search. All of it feeds into one flat
+// highlight (see TACTICAL_HIGHLIGHT_DARKNESS) rather than a per-category
+// color - same single-shade visual the old prior-based darkening used,
+// just driven by real patterns instead of a heuristic score.
+const LINE_DIRS = [[1, 0], [0, 1], [1, 1], [1, -1]];
+const ALL_DIRS = [[0, 1], [1, 0], [1, 1], [-1, 1], [0, -1], [-1, 0], [-1, -1], [1, -1]];
+
+function inBoard(x, y) {
+  return x >= 0 && x < BOARD_SIZE && y >= 0 && y < BOARD_SIZE;
+}
+
+function hasStone(x, y, player) {
+  return inBoard(x, y) && game.getStoneAt(x, y) === player;
+}
+
+function isEmptyCell(x, y) {
+  return inBoard(x, y) && game.getStoneAt(x, y) === 0;
+}
+
+// Consecutive `player` stones starting one step past (x, y) in direction
+// (dx, dy) - not counting (x, y) itself, which is the hypothetical move
+// being tested (it may still be empty at this point).
+function consecutiveOwn(player, x, y, dx, dy) {
+  let count = 0;
+  let px = x + dx, py = y + dy;
+  while (hasStone(px, py, player)) {
+    count++;
+    px += dx;
+    py += dy;
+  }
+  return count;
+}
+
+// Would placing `player`'s stone at (x, y) create (or complete) an open
+// three - solid _XXX_, or one of the gapped _X_XX_/_XX_X_ shapes - in any
+// of the 4 line directions? Ports PenteGame::evaluateMove's
+// createOpenThreeCount patterns exactly (minus the scoring/counting).
+function wouldCreateOpenThree(x, y, player) {
+  const hasMy = (px, py) => hasStone(px, py, player);
+  const isEmpty = isEmptyCell;
+  for (const [dx, dy] of LINE_DIRS) {
+    const posCount = consecutiveOwn(player, x, y, dx, dy);
+    const negCount = consecutiveOwn(player, x, y, -dx, -dy);
+    const total = 1 + posCount + negCount;
+
+    // Solid open three: _ X X X _
+    if (total === 3) {
+      const posEndX = x + dx * (posCount + 1), posEndY = y + dy * (posCount + 1);
+      const negEndX = x - dx * (negCount + 1), negEndY = y - dy * (negCount + 1);
+      if (isEmpty(posEndX, posEndY) && isEmpty(negEndX, negEndY)) return true;
+    }
+
+    // Gap open three patterns (X_XX and XX_X with open ends), 6
+    // orientations - same patterns as PenteGame::evaluateMove.
+    if (isEmpty(x + dx, y + dy) && hasMy(x + dx * 2, y + dy * 2) && hasMy(x + dx * 3, y + dy * 3) &&
+        isEmpty(x - dx, y - dy) && isEmpty(x + dx * 4, y + dy * 4)) return true;
+    if (hasMy(x - dx * 2, y - dy * 2) && isEmpty(x - dx, y - dy) && hasMy(x + dx, y + dy) &&
+        isEmpty(x - dx * 3, y - dy * 3) && isEmpty(x + dx * 2, y + dy * 2)) return true;
+    if (hasMy(x - dx * 3, y - dy * 3) && isEmpty(x - dx * 2, y - dy * 2) && hasMy(x - dx, y - dy) &&
+        isEmpty(x - dx * 4, y - dy * 4) && isEmpty(x + dx, y + dy)) return true;
+    if (hasMy(x + dx, y + dy) && isEmpty(x + dx * 2, y + dy * 2) && hasMy(x + dx * 3, y + dy * 3) &&
+        isEmpty(x - dx, y - dy) && isEmpty(x + dx * 4, y + dy * 4)) return true;
+    if (hasMy(x - dx, y - dy) && isEmpty(x + dx, y + dy) && hasMy(x + dx * 2, y + dy * 2) &&
+        isEmpty(x - dx * 2, y - dy * 2) && isEmpty(x + dx * 3, y + dy * 3)) return true;
+    if (hasMy(x - dx * 3, y - dy * 3) && hasMy(x - dx * 2, y - dy * 2) && isEmpty(x - dx, y - dy) &&
+        isEmpty(x - dx * 4, y - dy * 4) && isEmpty(x + dx, y + dy)) return true;
+  }
+  return false;
+}
+
+// Would placing `player`'s stone at (x, y) create a four threat - solid
+// _XXXX_ with at least one open end, or one of the gapped _XX_XX_/
+// _X_XXX_/_XXX_X_ shapes - in any of the 4 line directions? Ports
+// PenteGame::evaluateMove's createFiveThreatCount patterns (minus the
+// immediate 5-in-a-row win case, which isn't one of these shapes).
+function wouldCreateFourThreat(x, y, player) {
+  const hasMy = (px, py) => hasStone(px, py, player);
+  const isEmpty = isEmptyCell;
+  for (const [dx, dy] of LINE_DIRS) {
+    const posCount = consecutiveOwn(player, x, y, dx, dy);
+    const negCount = consecutiveOwn(player, x, y, -dx, -dy);
+    const total = 1 + posCount + negCount;
+
+    // Solid four with one open end: X X X X _ or _ X X X X
+    if (total === 4) {
+      const posEndX = x + dx * (posCount + 1), posEndY = y + dy * (posCount + 1);
+      const negEndX = x - dx * (negCount + 1), negEndY = y - dy * (negCount + 1);
+      if (isEmpty(posEndX, posEndY) || isEmpty(negEndX, negEndY)) return true;
+    }
+
+    // Gap four patterns (X X X _ X, X X _ X X, X _ X X X) - same patterns
+    // as PenteGame::evaluateMove.
+    if (posCount === 3 && isEmpty(x + dx * 4, y + dy * 4) && hasMy(x + dx * 5, y + dy * 5)) return true;
+    if (negCount === 3 && isEmpty(x - dx * 4, y - dy * 4) && hasMy(x - dx * 5, y - dy * 5)) return true;
+    if (posCount === 2 && isEmpty(x + dx * 3, y + dy * 3) && hasMy(x + dx * 4, y + dy * 4) &&
+        hasMy(x + dx * 5, y + dy * 5)) return true;
+    if (negCount === 2 && isEmpty(x - dx * 3, y - dy * 3) && hasMy(x - dx * 4, y - dy * 4) &&
+        hasMy(x - dx * 5, y - dy * 5)) return true;
+    if (posCount === 1 && isEmpty(x + dx * 2, y + dy * 2) && hasMy(x + dx * 3, y + dy * 3) &&
+        hasMy(x + dx * 4, y + dy * 4) && hasMy(x + dx * 5, y + dy * 5)) return true;
+    if (negCount === 1 && isEmpty(x - dx * 2, y - dy * 2) && hasMy(x - dx * 3, y - dy * 3) &&
+        hasMy(x - dx * 4, y - dy * 4) && hasMy(x - dx * 5, y - dy * 5)) return true;
+  }
+  return false;
+}
+
+// Would placing `player`'s stone at (x, y) block an opponent's open three -
+// cap one open end of their existing solid _OOO_, or fill the gap of one
+// of their gapped O_OO/OO_O threes - in any of the 4 line directions?
+// Ports PenteGame::evaluateMove's blockOpenThreeCount patterns exactly.
+// Structurally different from wouldCreateOpenThree, not just the same
+// check with the other player's stones: an open three needs both ends
+// open, so *blocking* one only ever needs to look at one side at a time.
+function wouldBlockOpenThree(x, y, player) {
+  const opponent = player === 1 ? 2 : 1;
+  const hasOpp = (px, py) => hasStone(px, py, opponent);
+  const isEmpty = isEmptyCell;
+  for (const [dx, dy] of LINE_DIRS) {
+    const oppPosCount = consecutiveOwn(opponent, x, y, dx, dy);
+    const oppNegCount = consecutiveOwn(opponent, x, y, -dx, -dy);
+
+    // Block opponent's solid open three: P O O O _ or _ O O O P
+    if (oppPosCount === 3 && isEmpty(x + dx * 4, y + dy * 4)) return true;
+    if (oppNegCount === 3 && isEmpty(x - dx * 4, y - dy * 4)) return true;
+
+    // Block opponent's gap open three (O_OO and OO_O), 4 orientations -
+    // same patterns as PenteGame::evaluateMove.
+    if (hasOpp(x + dx, y + dy) && isEmpty(x + dx * 2, y + dy * 2) && hasOpp(x + dx * 3, y + dy * 3) &&
+        hasOpp(x + dx * 4, y + dy * 4) && isEmpty(x + dx * 5, y + dy * 5)) return true;
+    if (hasOpp(x - dx, y - dy) && isEmpty(x - dx * 2, y - dy * 2) && hasOpp(x - dx * 3, y - dy * 3) &&
+        hasOpp(x - dx * 4, y - dy * 4) && isEmpty(x - dx * 5, y - dy * 5)) return true;
+    if (hasOpp(x + dx, y + dy) && hasOpp(x + dx * 2, y + dy * 2) && isEmpty(x + dx * 3, y + dy * 3) &&
+        hasOpp(x + dx * 4, y + dy * 4) && isEmpty(x + dx * 5, y + dy * 5)) return true;
+    if (hasOpp(x - dx, y - dy) && hasOpp(x - dx * 2, y - dy * 2) && isEmpty(x - dx * 3, y - dy * 3) &&
+        hasOpp(x - dx * 4, y - dy * 4) && isEmpty(x - dx * 5, y - dy * 5)) return true;
+  }
+  return false;
+}
+
+// Would placing `player`'s stone at (x, y) block an opponent's four threat
+// - cap their already-solid _OOOO_, or fill the gap of one of their
+// gapped OOO_O/OO_OO/O_OOO fours - in any of the 4 line directions? Ports
+// PenteGame::evaluateMove's blockFiveThreatCount patterns, minus an
+// immediate opponent win (oppTotal >= 5 there - not one of these shapes,
+// see wouldCreateFourThreat's own note) and 2 of its 8 gap checks
+// (the "position 2" ones) which are unreachable in the source itself -
+// each requires a count of 0 in the same direction it then checks
+// hasOpp on, which can never both be true.
+function wouldBlockFourThreat(x, y, player) {
+  const opponent = player === 1 ? 2 : 1;
+  const hasOpp = (px, py) => hasStone(px, py, opponent);
+  const isEmpty = isEmptyCell;
+  for (const [dx, dy] of LINE_DIRS) {
+    const oppPosCount = consecutiveOwn(opponent, x, y, dx, dy);
+    const oppNegCount = consecutiveOwn(opponent, x, y, -dx, -dy);
+
+    // Blocking solid four: O O O O P or P O O O O
+    if (oppPosCount === 4) return true;
+    if (oppNegCount === 4) return true;
+
+    // Block O O O _ O / O _ O O O (filling the gap blocks the threat), and
+    // the same shapes approached from the other side.
+    if (oppPosCount === 0 && oppNegCount === 3 && hasOpp(x + dx, y + dy) && hasOpp(x + dx * 2, y + dy * 2)) {
+      return true;
+    }
+    if (oppNegCount === 0 && oppPosCount === 3 && hasOpp(x - dx, y - dy) && hasOpp(x - dx * 2, y - dy * 2)) {
+      return true;
+    }
+    // Block O O _ O O (P fills the middle gap)
+    if (oppPosCount === 2 && oppNegCount === 2) return true;
+    if (oppNegCount === 3 && isEmpty(x + dx, y + dy) && hasOpp(x + dx * 2, y + dy * 2)) return true;
+    if (oppPosCount === 3 && isEmpty(x - dx, y - dy) && hasOpp(x - dx * 2, y - dy * 2)) return true;
+  }
+  return false;
+}
+
+// Would placing `player`'s stone at (x, y) capture a pair of opponent
+// stones, or defend one of `player`'s own pairs against a capture, in any
+// of the 8 directions? Ports PenteGame::evaluateMove's
+// captureCount/blockCaptureCount patterns exactly (minus the vulnerable-
+// move penalty and the Keryo 3-stone variant, neither asked for here).
+function wouldCaptureOrDefend(x, y, player) {
+  const opponent = player === 1 ? 2 : 1;
+  for (const [dx, dy] of ALL_DIRS) {
+    const x1 = x + dx, y1 = y + dy;
+    const x2 = x + dx * 2, y2 = y + dy * 2;
+    const x3 = x + dx * 3, y3 = y + dy * 3;
+    if (!inBoard(x3, y3)) continue;
+    // Capture: (place) - oppStone - oppStone - myStone (completes a capture)
+    if (hasStone(x1, y1, opponent) && hasStone(x2, y2, opponent) && hasStone(x3, y3, player)) return true;
+    // Defend: (place) - myStone - myStone - oppStone (fills the open end of
+    // a pair the opponent could otherwise have flanked and captured)
+    if (hasStone(x1, y1, player) && hasStone(x2, y2, player) && hasStone(x3, y3, opponent)) return true;
+  }
+  return false;
+}
+
+// Whether (x, y) is worth a glance for `player` under any of the three
+// categories, either side - a plain OR, not a count: this only ever drives
+// a single flat highlight (see tacticalHighlightShadow), so which or how
+// many categories matched doesn't change the visual.
+function isTacticalCell(x, y, player) {
+  return (
+    wouldCreateOpenThree(x, y, player) ||
+    wouldBlockOpenThree(x, y, player) ||
+    wouldCreateFourThreat(x, y, player) ||
+    wouldBlockFourThreat(x, y, player) ||
+    wouldCaptureOrDefend(x, y, player)
+  );
+}
+
+// Same flat darkening the old prior-based highlight used (see git history)
+// - now driven by real board patterns instead of a heuristic score, but
+// still just the one shade, not a color per category.
+const TACTICAL_HIGHLIGHT_DARKNESS = 0.35;
+
+function tacticalHighlightShadow(x, y, player) {
+  return isTacticalCell(x, y, player) ? `inset 0 0 0 999px rgba(0, 0, 0, ${TACTICAL_HIGHLIGHT_DARKNESS})` : '';
+}
+
 // --- Rendering ---
 function render() {
   renderBoard();
@@ -738,6 +973,7 @@ function render() {
 
 function renderBoard() {
   const cells = boardEl.children;
+  const mover = game.getCurrentPlayer();
   for (let y = 0; y < BOARD_SIZE; y++) {
     for (let x = 0; x < BOARD_SIZE; x++) {
       const cell = cells[cellIndex(x, y)];
@@ -751,6 +987,11 @@ function renderBoard() {
         const stone = document.createElement('div');
         stone.className = 'stone ' + displayColor(stoneVal).toLowerCase();
         cell.appendChild(stone);
+      } else {
+        // Tactical pattern highlighting (see its own section above) - every
+        // empty cell, not just ones the book has ever expanded onto.
+        const shadow = tacticalHighlightShadow(x, y, mover);
+        if (shadow) cell.style.boxShadow = shadow;
       }
     }
   }
@@ -782,20 +1023,9 @@ function renderBoard() {
   // isKnownMove - rather than being redirected to whichever twin book_db
   // happens to store).
   if (bookEntry) {
-    const toMoveColor = displayColor(game.getCurrentPlayer()).toLowerCase();
+    const toMoveColor = displayColor(mover).toLowerCase();
     const moves = allowedTopMoves();
     const stab = stabilizerOfBoard(currentStones());
-    // Priors come from the engine's own heuristic policy (see
-    // HeuristicEvaluator::evaluatePolicy / PenteGame::evaluateMove), but
-    // every "boring" candidate move already gets a flat nonzero baseline
-    // score before any bonus for an actual pattern (open three, capture
-    // threat/defense, four threat, etc.) is added - so most moves share
-    // that same baseline prior, and "prior > 0" alone doesn't mean
-    // tactically relevant. Find that baseline (the most common prior here,
-    // same idea as ParallelMCTS::getTopMoves' server-side cutoff) and only
-    // darken moves that actually rise above it, scaled by how far above.
-    const baseline = modePrior(moves.map(m => m.prior));
-    const maxPrior = Math.max(0, ...moves.map(m => m.prior));
     moves.forEach((m, i) => {
       const expanded = moveState(m) !== 'none';
       const childValue = childValueForViewer(m);
@@ -803,10 +1033,6 @@ function renderBoard() {
         const { x, y } = parseMoveStr(move);
         const cell = cells[cellIndex(x, y)];
         if (cell.classList.contains('occupied')) return; // shouldn't happen, but never draw a ghost over a real stone
-        if (m.prior > baseline * 1.0001 && maxPrior > baseline) {
-          const darkness = 0.35 * (m.prior - baseline) / (maxPrior - baseline);
-          cell.style.boxShadow = `inset 0 0 0 999px rgba(0,0,0,${darkness})`;
-        }
         if (childValue != null) {
           cell.dataset.tooltip = `${move} - ${childValue.toFixed(3)}`;
         }
@@ -817,25 +1043,6 @@ function renderBoard() {
       });
     });
   }
-}
-
-// The most common prior among a list (rounded to tolerate float noise) -
-// see renderBoard's use of this as the "ordinary move" baseline to darken
-// squares against.
-function modePrior(priors) {
-  const counts = new Map();
-  let best = 0, bestCount = 0;
-  for (const p of priors) {
-    if (p <= 0) continue;
-    const key = Math.round(p * 1e6);
-    const count = (counts.get(key) || 0) + 1;
-    counts.set(key, count);
-    if (count > bestCount) {
-      bestCount = count;
-      best = p;
-    }
-  }
-  return best;
 }
 
 // Every node's own value is stored from the perspective of whoever just

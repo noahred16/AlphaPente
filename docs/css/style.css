@@ -265,9 +265,10 @@ body.book-page #status {
 
 /* Hovering a move's link in the table (see renderMovesTable) highlights its
    cell here. `outline` rather than `box-shadow` - renderBoard sets an inline
-   box-shadow of its own for prior-based darkening, and an inline style
-   always wins over a class's box-shadow rule, which would otherwise hide
-   this on exactly the moves most worth highlighting. */
+   box-shadow of its own for tactical pattern highlighting (open
+   three/capture/four-threat - see tacticalHighlightShadows), and an inline
+   style always wins over a class's box-shadow rule, which would otherwise
+   hide this on exactly the moves most worth highlighting. */
 .cell.hovered {
   outline: 3px solid var(--last-move);
   outline-offset: -3px;
@@ -278,9 +279,9 @@ body.book-page #status {
    over - see renderMovesTable. Stacks with .hovered's red outline rather
    than replacing it: both classes land on the same cell at once. A plain
    `background`, unlike .hovered's `outline` workaround above - renderBoard's
-   inline prior-darkening is a box-shadow, a different property, so it just
-   paints (and can slightly darken) this background rather than hiding it
-   the way it would a same-property class rule. */
+   inline tactical-highlight shadows use box-shadow, a different property,
+   so it just paints (and can slightly darken) this background rather than
+   hiding it the way it would a same-property class rule. */
 .cell.hovered-exact {
   background: var(--yellow-hover);
 }
