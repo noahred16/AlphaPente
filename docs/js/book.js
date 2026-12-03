@@ -1171,14 +1171,16 @@ function renderMovesTable() {
     const pending = state === 'queued' || state === 'in-progress';
 
     // Priors: the engine's own heuristic/NN policy weight for this move,
-    // straight from its last search at the parent - same precision the
-    // engine's own text dump uses (see ParallelMCTS::toJSON's ostream
-    // setprecision(3)). Always a real number, never blank - 0.0 is the
+    // straight from its last search at the parent - rounded to the nearest
+    // hundredth (coarser than the engine's own text dump, which uses 3
+    // decimal places - see ParallelMCTS::toJSON's ostream
+    // setprecision(3)), since this table's own column is for a glance, not
+    // the raw value. Always a real number, never blank - 0.0 is the
     // schema's own default for a manually-added move the engine never
     // itself explored (see _to_book_entry), same as a legitimately-computed
     // near-zero prior, so there's no "never expanded" case to special-case
     // here the way Visits/MCTS below do.
-    priorCell.textContent = m.prior.toFixed(3);
+    priorCell.textContent = m.prior.toFixed(2);
 
     // Visits: the root-level MCTS visit count this move itself received in
     // the *parent's* own last search - how much of that search's attention
