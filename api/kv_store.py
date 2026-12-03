@@ -748,7 +748,7 @@ def reset_queued_jobs(db: Rdict | None = None) -> None:
         db[_QUEUE_REGISTRY_KEY] = json.dumps({})
 
 
-def reset_stale_job_statuses(db: Rdict | None = None) -> int:
+def reset_stale_job_statuses(db: Rdict | None = None) -> list[list[str]]:
     """Flips every position entry still recorded as QUEUED or IN_PROGRESS
     back to FAILED - called once when the worker process starts, right
     alongside reset_queued_jobs (see the worker_ready signal handler in
@@ -771,8 +771,13 @@ def reset_stale_job_statuses(db: Rdict | None = None) -> int:
     Queue/Deepen/Re-run button to send it back through) rather than a dead
     end.
 
-    Returns how many entries were reset, for the startup log. Collects the
-    stale entries into a list before writing any of them back, rather than
+    Returns each reset entry's own "moves" (its real, as-stored move
+    sequence - not necessarily canonical, see save_entry's docstring),
+    oldest-queued position first is NOT guaranteed (book_db iteration order
+    isn't meaningful here) - just every one that was touched, so the
+    caller (the worker_ready handler) can log a direct link to each
+    alongside the summary count, not just how many. Collects the stale
+    entries into a list before writing any of them back, rather than
     mutating book_db mid-iteration over it.
     """
     db = db if db is not None else get_book_db()
@@ -789,7 +794,7 @@ def reset_stale_job_statuses(db: Rdict | None = None) -> int:
             entry["jobStatus"] = "FAILED"
             db[key] = json.dumps(entry)
 
-        return len(stale)
+        return [entry["moves"] for _, entry in stale]
 
 
 def _load_queue_registry(db: Rdict) -> dict:

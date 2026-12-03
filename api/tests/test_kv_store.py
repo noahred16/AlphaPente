@@ -303,12 +303,12 @@ def test_reset_stale_job_statuses_flips_queued_and_in_progress_to_failed(db):
     kv_store.save_entry(["K10", "L9"], job_status="IN_PROGRESS", db=db)
     kv_store.save_entry(["K12"], job_status="IDLE", db=db)  # untouched: not stale
 
-    reset_count = kv_store.reset_stale_job_statuses(db=db)
+    reset_moves = kv_store.reset_stale_job_statuses(db=db)
 
-    assert reset_count == 2
-    _, hash1, _ = kv_store.canonicalize(["K10"])
-    _, hash2, _ = kv_store.canonicalize(["K10", "L9"])
+    canonical_k10, hash1, _ = kv_store.canonicalize(["K10"])
+    canonical_k10l9, hash2, _ = kv_store.canonicalize(["K10", "L9"])
     _, hash3, _ = kv_store.canonicalize(["K12"])
+    assert sorted(reset_moves) == sorted([canonical_k10, canonical_k10l9])
     assert kv_store.get_entry(hash1, db=db)["jobStatus"] == "FAILED"
     assert kv_store.get_entry(hash2, db=db)["jobStatus"] == "FAILED"
     assert kv_store.get_entry(hash3, db=db)["jobStatus"] == "IDLE"
@@ -348,7 +348,7 @@ def test_reset_stale_job_statuses_is_a_no_op_when_nothing_is_stale(db):
     kv_store.save_entry(["K10"], job_status="IDLE", db=db)
     kv_store.save_entry(["K12"], job_status="FAILED", db=db)
 
-    assert kv_store.reset_stale_job_statuses(db=db) == 0
+    assert kv_store.reset_stale_job_statuses(db=db) == []
 
 
 def test_get_queued_jobs_returns_empty_list_when_book_db_does_not_exist_yet(tmp_path, monkeypatch):

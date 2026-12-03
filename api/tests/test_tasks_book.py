@@ -302,6 +302,48 @@ def test_worker_ready_signal_resets_the_queue_registry(db, monkeypatch):
     assert get_queued_jobs(db=db) == []
 
 
+def test_worker_ready_signal_also_resets_stale_job_statuses(db, monkeypatch):
+    """The per-position counterpart to the queue-registry reset above - a
+    jobStatus stuck at QUEUED/IN_PROGRESS from a dropped job must not
+    survive a worker restart either (see api.kv_store.reset_stale_job_
+    statuses)."""
+    import api.tasks.book as book_tasks
+    from api.kv_store import canonicalize, get_entry, save_entry
+
+    monkeypatch.setattr(book_tasks, "get_book_db", lambda: db)
+    save_entry(["K10"], job_status="QUEUED", db=db)
+
+    book_tasks._reset_queue_registry_on_startup()
+
+    _, hash_hex, _ = canonicalize(["K10"])
+    assert get_entry(hash_hex, db=db)["jobStatus"] == "FAILED"
+
+
+def test_worker_ready_signal_logs_a_link_for_each_reset_position(db, monkeypatch, caplog):
+    """A log line alone ("Reset N stale...") gives a count but no trace back
+    to which positions - this checks the per-position link (see
+    _book_ui_link) actually gets logged too, so there's something to
+    manually re-queue from."""
+    import logging
+
+    import api.tasks.book as book_tasks
+    from api.kv_store import save_entry
+
+    monkeypatch.setattr(book_tasks, "get_book_db", lambda: db)
+    save_entry(["K10"], job_status="IN_PROGRESS", db=db)
+
+    with caplog.at_level(logging.INFO, logger=book_tasks.logger.name):
+        book_tasks._reset_queue_registry_on_startup()
+
+    assert f"{book_tasks.settings.book_ui_base_url}/?moves=K10" in caplog.text
+
+
+def test_book_ui_link_is_the_bare_base_url_for_the_empty_position():
+    import api.tasks.book as book_tasks
+
+    assert book_tasks._book_ui_link([]) == book_tasks.settings.book_ui_base_url
+
+
 def test_evaluate_position_serializes_concurrent_searches(db, monkeypatch):
     """_search_semaphore exists precisely for this: several evaluate_position
     tasks dispatched at once (e.g. via the worker's --pool=threads) must

@@ -1,11 +1,13 @@
 import logging
 import threading
 import uuid
+from urllib.parse import urlencode
 
 from celery.signals import worker_ready
 from rocksdict import Rdict
 
 from api.celery_app import celery_app
+from api.config import settings
 from api.engine import run_search
 from api.kv_store import (
     add_parent_edge,
@@ -227,6 +229,17 @@ class SearchTimedOutError(RuntimeError):
 
 
 
+def _book_ui_link(moves: list[str]) -> str:
+    """A direct link to `moves`' own position in the book UI - matches
+    docs/js/book.js's own `?moves=a,b,c` query format (loadMovesFromUrl/
+    syncUrl), so pasting this straight into a browser lands on exactly that
+    position, ready to re-queue by hand. Only ever built for a log line -
+    nothing here parses it back."""
+    if not moves:
+        return settings.book_ui_base_url
+    return f"{settings.book_ui_base_url}/?{urlencode({'moves': ','.join(moves)})}"
+
+
 @worker_ready.connect
 def _reset_queue_registry_on_startup(**kwargs) -> None:
     """Clears the queue registry once, when the worker actually starts
@@ -246,12 +259,16 @@ def _reset_queue_registry_on_startup(**kwargs) -> None:
     now-gone dispatch). Without this, a job dropped by stopping the worker
     (or the whole stack) mid-run leaves its position permanently reading
     QUEUED/IN_PROGRESS - looking like it's still working - with no way to
-    manually send it back through."""
+    manually send it back through. Logs a direct link (see _book_ui_link)
+    to each reset position alongside the summary count, so there's an
+    actual trace to go back and re-queue them from, not just a number."""
     db = get_book_db()
     reset_queued_jobs(db=db)
-    reset_count = reset_stale_job_statuses(db=db)
-    if reset_count:
-        logger.info("Reset %d stale QUEUED/IN_PROGRESS job status(es) on worker startup", reset_count)
+    reset_moves = reset_stale_job_statuses(db=db)
+    if reset_moves:
+        logger.info("Reset %d stale QUEUED/IN_PROGRESS job status(es) on worker startup", len(reset_moves))
+        for moves in reset_moves:
+            logger.info("  -> %s", _book_ui_link(moves))
 
 
 def _search_and_save(
