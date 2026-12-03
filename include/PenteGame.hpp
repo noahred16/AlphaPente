@@ -26,7 +26,7 @@ class PenteGame {
         bool capturesEnabled = true; // Gomoku: false
         bool tournamentRule = true;  // 3rd move restriction
         int boardSize = 19;          // logical play area, centered within the physical BOARD_SIZE grid
-        int numOffsets = 16;
+        int numOffsets = 24;
         uint32_t seed = 0;           // 0 = non-deterministic, non-zero = deterministic
         bool renjuForbiddenMoves = false; // Renju forbidden-move rules (overline/double-four/double-three), Black only
 
@@ -34,7 +34,7 @@ class PenteGame {
         static Config pente() { return Config{}; }
         static Config gomoku() { return Config{10, false, false, false}; }
         static Config keryoPente() { return Config{15, true, true, true}; }
-        static Config renju() { return Config{10, false, false, false, 15, 16, 0, true}; }
+        static Config renju() { return Config{10, false, false, false, 15, 24, 0, true}; }
     };
 
     enum Player : uint8_t { NONE = 0, BLACK = 1, WHITE = 2 };

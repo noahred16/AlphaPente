@@ -11,7 +11,7 @@ int main(int argc, char *argv[]) {
     double timeBudgetSeconds = 10.0;
     uint64_t maxNodes = 0;
     int boardSize = 19;
-    int numOffsets = 16;
+    int numOffsets = 24;
 
     int opt;
     while ((opt = getopt(argc, argv, "t:n:B:o:h")) != -1) {

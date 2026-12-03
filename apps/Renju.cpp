@@ -13,7 +13,7 @@
 int main(int argc, char *argv[]) {
     std::cout << "Playing Renju (15x15, 5-in-a-row, no captures)..." << std::endl;
 
-    int numOffsets = 16;
+    int numOffsets = 24;
     bool nonInteractive = false;
     bool useSerial = false;
     int opt;

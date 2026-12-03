@@ -12,7 +12,7 @@
 int main(int argc, char *argv[]) {
     std::cout << "Playing Keryo-Pente (3-stone captures, 15 to win)..." << std::endl;
 
-    int numOffsets = 16;
+    int numOffsets = 24;
     bool nonInteractive = false;
     bool useSerial = false;
     int opt;

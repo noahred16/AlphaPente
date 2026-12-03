@@ -12,7 +12,7 @@
 
 // How to run: ./pente "1. K10 L9 2. K12 M10" 100000 [-o <numOffsets>] [-n] [-s]
 int main(int argc, char *argv[]) {
-    int numOffsets = 16;
+    int numOffsets = 24;
     int batchSize = 512;
     int boardSize = 19;
     bool nonInteractive = false;
