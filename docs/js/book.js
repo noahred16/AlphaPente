@@ -1226,6 +1226,11 @@ function renderMovesTable() {
 
     const state = moveState(m);
     const pending = state === 'queued' || state === 'in-progress';
+    // Also covers an already-expanded move's own child being requeued for a
+    // deeper re-run (see the Actions column's own "requeued…" label below) -
+    // DB Val treats that the same as never having a value at all, rather
+    // than keeping the stale one around.
+    const awaitingChildResult = pending || deepeningMoves.has(queueKey(m.move)) || m.childInProgress;
 
     // Priors: the engine's own heuristic/NN policy weight for this move,
     // straight from its last search at the parent - rounded to the nearest
@@ -1270,12 +1275,17 @@ function renderMovesTable() {
 
     // DB Val: the avgValue of the best reply found by the child's own,
     // independent search - one ply further than MCTS, so (see
-    // childValueForViewer) it needs exactly one flip MCTS itself
-    // doesn't. Blank if the child's own search hasn't produced anything
-    // yet, same as Status's "never expanded" case.
-    const childValue = childValueForViewer(m);
+    // childValueForViewer) it needs exactly one flip MCTS itself doesn't.
+    // "TBD" whenever a fresh result is awaited (awaitingChildResult, above)
+    // - whether this is the child's first-ever evaluation or a deeper
+    // re-run replacing an already-known value - rather than quietly keeping
+    // a stale number around; blank only if nothing's ever run and nothing's
+    // in flight either.
+    const childValue = awaitingChildResult ? null : childValueForViewer(m);
     if (childValue != null) {
       childValCell.textContent = childValue.toFixed(3);
+    } else if (awaitingChildResult) {
+      childValCell.textContent = 'TBD';
     }
 
     // Actions: a Queue/Deepen/Re-run request (only ever one of the three -
