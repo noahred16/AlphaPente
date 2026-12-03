@@ -748,6 +748,50 @@ def reset_queued_jobs(db: Rdict | None = None) -> None:
         db[_QUEUE_REGISTRY_KEY] = json.dumps({})
 
 
+def reset_stale_job_statuses(db: Rdict | None = None) -> int:
+    """Flips every position entry still recorded as QUEUED or IN_PROGRESS
+    back to FAILED - called once when the worker process starts, right
+    alongside reset_queued_jobs (see the worker_ready signal handler in
+    api/tasks/book.py), for the same reason: a job's QUEUED/IN_PROGRESS
+    jobStatus only ever gets written by evaluate_position/depth_search as
+    part of that one dispatch (see _search_and_save), and only ever moves on
+    from there once that same dispatch finishes - so anything still showing
+    QUEUED/IN_PROGRESS at startup belongs to a dispatch that got dropped
+    along with whatever process just (re)started (the worker stopped mid-
+    job, or the whole stack came down and back up) and will never finish it
+    itself. Without this, that position's jobStatus just sits there forever
+    - nothing else ever revisits it - showing as perpetually
+    queued/running in the UI with no way to act on it.
+
+    Reset to FAILED rather than IDLE: this *was* a real search that didn't
+    complete, the same situation _search_and_save's own except clause
+    already treats as FAILED for any other kind of failure - which also
+    means it gets the UI treatment FAILED already has (whatever
+    result/visit count the position still has from before, plus a
+    Queue/Deepen/Re-run button to send it back through) rather than a dead
+    end.
+
+    Returns how many entries were reset, for the startup log. Collects the
+    stale entries into a list before writing any of them back, rather than
+    mutating book_db mid-iteration over it.
+    """
+    db = db if db is not None else get_book_db()
+    with _book_db_write_lock:
+        stale = []
+        for key, raw in db.items():
+            if key == _QUEUE_REGISTRY_KEY:
+                continue
+            entry = json.loads(raw)
+            if entry.get("jobStatus") in ("QUEUED", "IN_PROGRESS"):
+                stale.append((key, entry))
+
+        for key, entry in stale:
+            entry["jobStatus"] = "FAILED"
+            db[key] = json.dumps(entry)
+
+        return len(stale)
+
+
 def _load_queue_registry(db: Rdict) -> dict:
     raw = db.get(_QUEUE_REGISTRY_KEY)
     return json.loads(raw) if raw is not None else {}

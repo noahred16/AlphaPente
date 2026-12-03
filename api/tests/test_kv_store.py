@@ -298,6 +298,59 @@ def test_reset_queued_jobs_clears_everything(db):
     assert kv_store.get_queued_jobs(db=db) == []
 
 
+def test_reset_stale_job_statuses_flips_queued_and_in_progress_to_failed(db):
+    kv_store.save_entry(["K10"], job_status="QUEUED", db=db)
+    kv_store.save_entry(["K10", "L9"], job_status="IN_PROGRESS", db=db)
+    kv_store.save_entry(["K12"], job_status="IDLE", db=db)  # untouched: not stale
+
+    reset_count = kv_store.reset_stale_job_statuses(db=db)
+
+    assert reset_count == 2
+    _, hash1, _ = kv_store.canonicalize(["K10"])
+    _, hash2, _ = kv_store.canonicalize(["K10", "L9"])
+    _, hash3, _ = kv_store.canonicalize(["K12"])
+    assert kv_store.get_entry(hash1, db=db)["jobStatus"] == "FAILED"
+    assert kv_store.get_entry(hash2, db=db)["jobStatus"] == "FAILED"
+    assert kv_store.get_entry(hash3, db=db)["jobStatus"] == "IDLE"
+
+
+def test_reset_stale_job_statuses_preserves_the_rest_of_the_entry(db):
+    kv_store.save_entry(
+        ["K10"],
+        job_status="QUEUED",
+        result={"solvedStatus": "UNSOLVED", "topMoves": [], "totalVisits": 1_300_000},
+        target_visits=2_000_000,
+        used_nn=True,
+        db=db,
+    )
+
+    kv_store.reset_stale_job_statuses(db=db)
+
+    _, hash_hex, _ = kv_store.canonicalize(["K10"])
+    entry = kv_store.get_entry(hash_hex, db=db)
+    assert entry["jobStatus"] == "FAILED"
+    assert entry["result"]["totalVisits"] == 1_300_000
+    assert entry["targetVisits"] == 2_000_000
+    assert entry["usedNN"] is True
+
+
+def test_reset_stale_job_statuses_does_not_touch_the_queue_registry(db):
+    kv_store.register_queued_job("job1", ["K10"], 200_000, db=db)
+    kv_store.save_entry(["K10"], job_status="QUEUED", db=db)
+
+    kv_store.reset_stale_job_statuses(db=db)
+
+    jobs = kv_store.get_queued_jobs(db=db)
+    assert len(jobs) == 1 and jobs[0]["moves"] == ["K10"]  # registry entry untouched
+
+
+def test_reset_stale_job_statuses_is_a_no_op_when_nothing_is_stale(db):
+    kv_store.save_entry(["K10"], job_status="IDLE", db=db)
+    kv_store.save_entry(["K12"], job_status="FAILED", db=db)
+
+    assert kv_store.reset_stale_job_statuses(db=db) == 0
+
+
 def test_get_queued_jobs_returns_empty_list_when_book_db_does_not_exist_yet(tmp_path, monkeypatch):
     monkeypatch.setattr(kv_store.settings, "book_db_path", str(tmp_path / "never-written.db"))
     monkeypatch.setattr(kv_store, "_book_db_reader", None)

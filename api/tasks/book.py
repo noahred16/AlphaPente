@@ -1,3 +1,4 @@
+import logging
 import threading
 import uuid
 
@@ -17,11 +18,14 @@ from api.kv_store import (
     propagate_book_status,
     register_queued_job,
     reset_queued_jobs,
+    reset_stale_job_statuses,
     save_entry,
     unregister_queued_job,
 )
 from api.schemas.book import JobStatus, SearchLevel
 from api.zobrist import canonicalize
+
+logger = logging.getLogger(__name__)
 
 # Hardcoded per-level iteration counts - the only search-depth control
 # exposed to the UI (see EvaluateRequest.level). VERY_FAST/FAST/MEDIUM target
@@ -230,8 +234,24 @@ def _reset_queue_registry_on_startup(**kwargs) -> None:
     kv_store.reset_queued_jobs. Anything recorded as pending at that moment
     is necessarily stale: this process's own dispatch-then-acquire-then-
     finally sequence below is the only thing that ever writes an entry, and
-    none of that survives a restart."""
-    reset_queued_jobs(db=get_book_db())
+    none of that survives a restart.
+
+    Also flips any position's own jobStatus still stuck at QUEUED/
+    IN_PROGRESS back to FAILED (see kv_store.reset_stale_job_statuses) -
+    the per-position counterpart to clearing the registry above: the
+    registry is just what the queue panel displays, but a position's own
+    jobStatus is what the book UI actually reads to decide whether to offer
+    a Queue/Deepen/Re-run button for it, and that's exactly as stale here as
+    the registry entry was (both are written only as part of the same
+    now-gone dispatch). Without this, a job dropped by stopping the worker
+    (or the whole stack) mid-run leaves its position permanently reading
+    QUEUED/IN_PROGRESS - looking like it's still working - with no way to
+    manually send it back through."""
+    db = get_book_db()
+    reset_queued_jobs(db=db)
+    reset_count = reset_stale_job_statuses(db=db)
+    if reset_count:
+        logger.info("Reset %d stale QUEUED/IN_PROGRESS job status(es) on worker startup", reset_count)
 
 
 def _search_and_save(
