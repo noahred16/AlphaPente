@@ -100,6 +100,16 @@ uvicorn api.main:app --reload
 celery -A api.celery_app worker --loglevel=info --pool=threads
 ```
 
+## Frontend (`docs/`)
+Plain static files (vanilla JS/HTML/CSS) - not a docker-compose service, serve
+independently once the API above is up:
+```bash
+cd docs && python3 -m http.server 8080
+```
+Open `http://localhost:8080/index.html`, or from any device on the tailnet:
+`http://100.108.225.5:8080/?moves=K10%2CK9`. It talks to the API on port 8000
+on the same host (see `docs/js/book.js`), so no further config is needed.
+
 ## Python scripts setup (temp)
 for `scripts/generate_tests.py` - TODO convert to cpp app
 same for `scripts/review.py` - TODO convert
