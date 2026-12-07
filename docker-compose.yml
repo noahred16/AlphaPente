@@ -8,8 +8,19 @@ services:
     build: .
     ports:
       - "8000:8000"
+    # GPU access goes through the "nvidia" runtime registered in this
+    # host's /etc/docker/daemon.json (nvidia-container-runtime), not the
+    # deploy.resources.reservations.devices block this replaced - that
+    # Swarm-style device-request path was mounting /dev/nvidia* read-only
+    # here, which silently breaks CUDA context creation: libtorch's
+    # torch::cuda::is_available() (src/NNEvaluator.cpp) just returns false
+    # and every NN search falls back to CPU with no error, just far slower
+    # than the real engine timeout math assumes.
+    runtime: nvidia
     environment:
       - REDIS_URL=redis://redis:6379/0
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
       # NN search levels (-N/-v, see api/tasks/book.py's SEARCH_LEVEL_USE_NN)
       # need a `pente` built with WITH_TORCH, which the image's own binary
       # deliberately isn't (see Dockerfile) - so instead this bind-mounts
@@ -29,13 +40,6 @@ services:
       - /home/noah-smith/repos/AlphaPente:/home/noah-smith/repos/AlphaPente:ro
     depends_on:
       - redis
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
 
   worker:
     build: .
@@ -76,8 +80,12 @@ services:
     # get_queue's docstring for what "queued" tracks). Bump it further still
     # if you regularly stack up a bigger backlog than this.
     command: celery -A api.celery_app worker --loglevel=info --pool=threads --concurrency=100
+    # See the identical runtime: nvidia comment on the api service above.
+    runtime: nvidia
     environment:
       - REDIS_URL=redis://redis:6379/0
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
       # pente (run via api/engine.py) needs these set; see setup.sh /
       # scripts/detect_system_specs.sh for how the repo's own .env picks
       # values - hardcoded here rather than detected at container startup,
@@ -92,13 +100,6 @@ services:
       - /home/noah-smith/repos/AlphaPente:/home/noah-smith/repos/AlphaPente:ro
     depends_on:
       - redis
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
 
   # Separate from the opening-book builder above: a read-only viewer over
   # self-play training data (training/models/runs/<run>/buffer.pt), not
