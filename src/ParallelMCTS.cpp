@@ -512,23 +512,27 @@ PenteGame::Move ParallelMCTS::search(const PenteGame &game) {
     // heuristic evaluator (plenty of real margin there in practice - measured
     // heuristic throughput is in the tens of thousands/sec, see
     // api/tasks/book.py's own SEARCH_LEVEL_ITERATIONS benchmarks, so this
-    // ceiling essentially never binds for it), but only 1k iters/sec
+    // ceiling essentially never binds for it), but only 250/sec
     // (config_.numEvalThreads > 0 - set only when an NN evaluator is in use,
-    // see apps/Pente.cpp) - half that floor, not the same one. The NN
-    // evaluator's own idle-machine throughput was measured at ~2.4k/sec
-    // (pente_v1_medium, 64ch/3rb): reusing the heuristic's 2k/sec floor for
-    // NN runs too left only ~20% headroom over that idle number, which is why
+    // see apps/Pente.cpp) - a small fraction of that floor, not the same one.
+    // The NN evaluator's own idle-machine throughput was measured at
+    // ~2.4k/sec (pente_v1_medium, 64ch/3rb), but a deep, well-developed book
+    // position can have dozens of legal root moves, and
     // Config::minRootVisits's own deficit-inflated NN_DEEP-sized searches
     // (hundreds of thousands to low millions of iterations, once every legal
-    // root move needs its own floor) kept tripping this under ordinary
-    // GPU/CPU contention - not actually stuck, just running slower than idle.
-    // Halving the assumed rate for NN runs doubles their own ceiling instead,
-    // without touching the heuristic path's (already huge) margin. 3-minute
-    // minimum either way so a heavier model or a large reused tree doesn't
-    // spuriously cut off a small interactive request. This is a safety-net
-    // ceiling, not an expected duration - a real search finishes well before
-    // hitting it.
-    long long itersPerSec = config_.numEvalThreads > 0 ? 1000LL : 2000LL;
+    // root move needs its own floor) still timed out under real worker load
+    // even at a 500/sec margin (a prior bump from the original 1k/sec) -
+    // confirmed not actually stuck via celery's own result backend: the same
+    // leaf's two most recent attempts both ran to that exact ceiling 32
+    // minutes apart and got discarded, a hair short of whatever real
+    // completion needed under worker-load GPU contention. Halving the
+    // assumed throughput again gives real headroom for that case too,
+    // without touching the heuristic path's (already huge) margin.
+    // 3-minute minimum either way so a heavier model or a large reused tree
+    // doesn't spuriously cut off a small interactive request. This is a
+    // safety-net ceiling, not an expected duration - a real search finishes
+    // well before hitting it.
+    long long itersPerSec = config_.numEvalThreads > 0 ? 250LL : 2000LL;
     auto timeoutMs = std::chrono::milliseconds(std::max(
         180000LL, static_cast<long long>(config_.maxIterations) * 1000LL / itersPerSec));
     bool completed = workerPool_->waitForCompletion(timeoutMs);
