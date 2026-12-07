@@ -75,6 +75,13 @@ class NNEvaluator : public Evaluator {
     std::vector<std::pair<std::vector<std::pair<PenteGame::Move, float>>, float>>
         evaluateBatch(const std::vector<PenteGame> &games) override;
 
+    // False means torch::cuda::is_available() was false at construction, so
+    // this evaluator silently fell back to CPU - orders of magnitude slower
+    // than the search timeout math (ParallelMCTS.cpp) assumes. Callers that
+    // need NN-speed inference (apps/Pente.cpp's -N/-p) should check this and
+    // refuse to run rather than quietly crawling on CPU.
+    bool isOnGpu() const;
+
   private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

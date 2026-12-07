@@ -194,6 +194,22 @@ int main(int argc, char *argv[]) {
     std::unique_ptr<NNEvaluator> nnEval;
     if (!nnPath.empty()) {
         nnEval = std::make_unique<NNEvaluator>(nnPath, channels, resBlocks);
+        if (!nnEval->isOnGpu()) {
+            // Silently running NN mode on CPU is far slower than the search
+            // timeout math assumes (see ParallelMCTS.cpp's itersPerSec) - it
+            // doesn't crash, it just makes every search time out and get
+            // discarded, which looks like a stuck queue rather than a GPU
+            // problem. Caught this exact failure mode once already (Docker's
+            // deploy.resources.reservations.devices mounting /dev/nvidia*
+            // read-only, so torch::cuda::is_available() came back false) -
+            // fail loudly instead of quietly crawling on CPU.
+            std::cerr << "Error: -N/-p requested NN mode, but libtorch isn't running on the GPU "
+                         "(torch::cuda::is_available() is false) - refusing to silently fall back "
+                         "to CPU. Check GPU access (nvidia-smi, container runtime/device config) "
+                         "and retry."
+                      << std::endl;
+            return 1;
+        }
         evaluator = nnEval.get();
     }
 #endif

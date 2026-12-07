@@ -39,6 +39,8 @@ NNEvaluator::NNEvaluator(const std::string &modelPath, int channels, int resBloc
 
 NNEvaluator::~NNEvaluator() = default;
 
+bool NNEvaluator::isOnGpu() const { return impl_->device.is_cuda(); }
+
 // Build input tensors from game state, from current player's perspective.
 std::pair<torch::Tensor, torch::Tensor> NNEvaluator::gameToTensors(const PenteGame &game) {
     constexpr int B = PenteGame::BOARD_SIZE;
