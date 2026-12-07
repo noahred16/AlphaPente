@@ -1,5 +1,11 @@
 * {
   box-sizing: border-box;
+  /* Stops mobile Safari/Chrome's double-tap-to-zoom gesture (a real nuisance
+     on a board you're actually tapping moves onto) while still allowing
+     pinch-zoom, unlike the viewport meta tag's user-scalable=no/
+     maximum-scale=1, which would kill pinch-zoom too - an accessibility
+     regression for anyone who needs to zoom in. */
+  touch-action: manipulation;
 }
 
 :root {
@@ -27,6 +33,13 @@ h1 {
 #toolbar {
   margin-bottom: 0.5em;
   display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.5em;
+}
+
+.toolbar-row {
+  display: flex;
   flex-wrap: wrap;
   justify-content: center;
   align-items: center;
@@ -48,6 +61,29 @@ h1 {
   line-height: 1.2;
 }
 
+/* One consistent inline-SVG icon family (see docs/js/book.js's ICONS) for
+   every icon button - the toolbar's and the moves/saved-games tables'
+   remove controls - instead of a mix of plain-text arrows and
+   platform-rendered emoji, whose actual glyph varies by OS/browser font. */
+.icon {
+  width: 1.1em;
+  height: 1.1em;
+  vertical-align: -0.2em;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Filled look (lit star, sparkles) - .icon's own fill: none above is a CSS
+   rule, which beats the plain fill="currentColor" attribute these SVGs also
+   carry, so it needs this class to actually take effect. */
+.icon-filled {
+  fill: currentColor;
+  stroke: none;
+}
+
 /* Evaluation jobs dispatched but not yet finished (see book.js's loadQueue) -
    a plain badge, not a button: nothing to click, just a live count. */
 #queue-count {
@@ -57,12 +93,6 @@ h1 {
   color: #fff;
   border-radius: 999px;
   line-height: 1.2;
-}
-
-#settings-btn {
-  font-size: 1.6em;
-  padding: 0.2em 0.5em;
-  line-height: 1;
 }
 
 #settings-dialog {
@@ -335,6 +365,32 @@ body.book-page #status {
   justify-content: center;
   align-items: flex-start;
   gap: 1.5em;
+}
+
+/* Groups the board with its own undo/redo row directly underneath it (see
+   index.html's #board-nav) - a flex column so that row stays centered under
+   the board regardless of the board's own width. */
+#board-column {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.5em;
+}
+
+#board-nav {
+  display: flex;
+  gap: 0.5em;
+}
+
+#board-nav button {
+  font-size: 1em;
+  padding: 0.4em 0.8em;
+  background: var(--yellow);
+  color: var(--green-dark);
+  border: 1px solid var(--green);
+  border-radius: 4px;
+  cursor: pointer;
+  line-height: 1.2;
 }
 
 /* Groups the moves table with the queue panel (see index.html) so the panel

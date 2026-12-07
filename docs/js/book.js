@@ -18,6 +18,27 @@ const EXPAND_LIMIT_STORAGE_KEY = 'pente-book-expand-limit';
 const TACTICAL_HINTS_STORAGE_KEY = 'pente-book-tactical-hints';
 const STARRED_STORAGE_KEY = 'pente-book-starred-games';
 
+// A small inline-SVG icon set (stroke-based, feather-icons style, sized via
+// the shared .icon class in style.css) so every button in the toolbar and
+// moves table draws from one consistent icon family rather than a mix of
+// plain-text arrows and platform-rendered emoji (✕/✨/🗑/★, whose actual
+// glyph varies by OS/browser font). Only the two with a meaningfully
+// "filled" look (star, sparkles) add the icon-filled class - a plain
+// fill="currentColor" attribute doesn't work here, since .icon's own
+// fill: none is a CSS rule and beats a presentation attribute.
+// Every other icon just inherits .icon's own stroke/fill defaults.
+const ICONS = {
+  close: '<svg class="icon" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
+  arrowLeft: '<svg class="icon" viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>',
+  arrowRight: '<svg class="icon" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>',
+  refresh: '<svg class="icon" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>',
+  starOutline: '<svg class="icon" viewBox="0 0 24 24"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>',
+  starFilled: '<svg class="icon icon-filled" viewBox="0 0 24 24"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>',
+  sparkles: '<svg class="icon icon-filled" viewBox="0 0 24 24"><path d="M12 2l1.8 5.4L19 9l-5.2 1.6L12 16l-1.8-5.4L5 9l5.2-1.6z"/><path d="M19 3l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z"/><path d="M5 16l.6 1.8 1.8.6-1.8.6L5 21l-.6-1.8-1.8-.6 1.8-.6z"/></svg>',
+  settings: '<svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
+  trash: '<svg class="icon" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6m5 0V4a2 2 0 0 1 2-2h0a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>',
+};
+
 // Mirrors api/tasks/book.py's SEARCH_LEVEL_ITERATIONS exactly (same hardcoded
 // values, same reasoning) - every targetVisits/childTargetVisits the backend
 // ever hands back is exactly one of these numbers (or null, for a position
@@ -84,6 +105,7 @@ const expandModeAllRadio = document.getElementById('expand-mode-all');
 const expandLimitInput = document.getElementById('expand-limit-input');
 const tacticalHintsToggle = document.getElementById('tactical-hints-toggle');
 const depthSearchBtn = document.getElementById('depth-search-btn');
+const jumpToTargetBtn = document.getElementById('jump-to-target-btn');
 const queueCountEl = document.getElementById('queue-count');
 const queueSummaryEl = document.getElementById('queue-summary');
 const queueTableBody = document.querySelector('#queue-table tbody');
@@ -442,6 +464,18 @@ async function queueDepthSearch(moves, level) {
   return res.json();
 }
 
+// GET /pente/book/depth-search/target: read-only - where a Depth Solve
+// queued right now, at `level`, would actually land (see
+// kv_store.find_deepest_promising_leaf_display) - for the "jump to it"
+// button, which never dispatches a job itself.
+async function fetchDepthSearchTarget(moves, level) {
+  const params = new URLSearchParams({ level });
+  for (const m of moves) params.append('moves', m);
+  const res = await fetch(`${API_BASE}/pente/book/depth-search/target?${params}`);
+  if (!res.ok) throw new Error(`GET /pente/book/depth-search/target failed: ${res.status}`);
+  return res.json();
+}
+
 async function putAllowedMoves(moves, allowedMoves) {
   const res = await fetch(`${API_BASE}/pente/book/allowed-moves`, {
     method: 'PUT',
@@ -707,15 +741,15 @@ function toggleStarred() {
 
 function renderStarButton() {
   const starred = starredGames.has(positionKey(moveHistory));
-  starBtn.textContent = starred ? '★' : '☆';
+  starBtn.innerHTML = starred ? ICONS.starFilled : ICONS.starOutline;
   starBtn.title = starred ? 'Remove this saved position' : 'Save this position';
 }
 
 function renderSavedGames() {
   const games = [...starredGames.values()].sort((a, b) => b.starredAt - a.starredAt);
-  savedSummaryEl.textContent = games.length
+  savedSummaryEl.innerHTML = games.length
     ? `${games.length} saved position${games.length === 1 ? '' : 's'}.`
-    : 'No saved positions yet - click ☆ to save one.';
+    : `No saved positions yet - click ${ICONS.starOutline} to save one.`;
 
   savedTableBody.innerHTML = '';
   games.forEach((saved, i) => {
@@ -733,7 +767,7 @@ function renderSavedGames() {
     const removeBtn = document.createElement('button');
     removeBtn.className = 'remove-btn';
     removeBtn.title = 'Remove this saved position';
-    removeBtn.textContent = '★';
+    removeBtn.innerHTML = ICONS.starFilled;
     removeBtn.addEventListener('click', () => {
       starredGames.delete(positionKey(saved.moves));
       saveStarredGames();
@@ -1359,7 +1393,7 @@ function renderMovesTable() {
     const removeBtn = document.createElement('button');
     removeBtn.className = 'remove-btn';
     removeBtn.title = `Delete ${m.move} (and its subtree, unless reachable elsewhere)`;
-    removeBtn.textContent = '🗑';
+    removeBtn.innerHTML = ICONS.trash;
     removeBtn.addEventListener('click', () => removeAllowedMove(m.move, removeBtn));
     deleteCell.appendChild(removeBtn);
 
@@ -1682,6 +1716,22 @@ async function onDepthSearchClick() {
   }
 }
 
+// Jumps the board straight to wherever a Depth Solve from here would land,
+// without actually queuing one - just the read-only GET above, then
+// newGame() to replay onto that exact position, same as loading a shared
+// link (see loadMovesFromUrl).
+async function onJumpToDepthSearchTargetClick() {
+  jumpToTargetBtn.disabled = true;
+  try {
+    const { moves } = await fetchDepthSearchTarget(moveHistory, currentLevel());
+    newGame(moves); // replays onto that position and syncs the URL, same as loadMovesFromUrl's own newGame() call
+  } catch (e) {
+    statusEl.textContent = `Error finding Depth Solve target: ${e.message}`;
+  } finally {
+    jumpToTargetBtn.disabled = false;
+  }
+}
+
 // Reset always starts fresh at the center opening, ignoring the URL (unlike
 // the initial load below) - and () => newGame(), not newGame directly, since
 // addEventListener would otherwise pass the click event itself as
@@ -1689,9 +1739,19 @@ async function onDepthSearchClick() {
 resetBtn.addEventListener('click', () => newGame());
 undoBtn.addEventListener('click', undoMove);
 redoBtn.addEventListener('click', redoMove);
+
+// Left/right arrow keys mirror the undo/redo buttons - skipped while a form
+// control has focus (e.g. the settings dialog's level <select>) so arrow
+// keys still do their normal job there instead of also moving the board.
+document.addEventListener('keydown', (e) => {
+  if (['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
+  if (e.key === 'ArrowLeft') undoMove();
+  else if (e.key === 'ArrowRight') redoMove();
+});
 refreshBtn.addEventListener('click', loadBookEntry);
 starBtn.addEventListener('click', toggleStarred);
 depthSearchBtn.addEventListener('click', onDepthSearchClick);
+jumpToTargetBtn.addEventListener('click', onJumpToDepthSearchTargetClick);
 
 PenteModule().then(mod => {
   Module = mod;

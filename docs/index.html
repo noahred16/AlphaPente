@@ -10,14 +10,13 @@
 <h1>Pente Book Builder</h1>
 
 <div id="toolbar">
-  <button id="reset">Reset</button>
-  <button id="undo" title="Undo">←</button>
-  <button id="redo" title="Redo">→</button>
-  <button id="refresh" title="Refresh">↻</button>
-  <button id="star-btn" title="Save this position">☆</button>
-  <button id="depth-search-btn" title="Queue a job that finds the most-promising position to expand down the current best line from here (perspective is whoever's turn it is right now): on our own turn adds only the top few candidate replies, but on the opponent's turn adds every legal reply, since proving we win there means refuting all of them - click again to queue another, one level further">Depth Solve</button>
-  <button id="settings-btn" title="Search settings">⚙</button>
-  <span id="queue-count" title="Evaluation jobs dispatched but not yet finished" hidden></span>
+  <div class="toolbar-row">
+    <button id="refresh" title="Refresh"><svg class="icon" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg></button>
+    <button id="star-btn" title="Save this position"><svg class="icon" viewBox="0 0 24 24"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg></button>
+    <button id="depth-search-btn" title="Queue a job that finds the most-promising position to expand down the current best line from here (perspective is whoever's turn it is right now): on our own turn adds only the top few candidate replies, but on the opponent's turn adds every legal reply, since proving we win there means refuting all of them - click again to queue another, one level further"><svg class="icon icon-filled" viewBox="0 0 24 24"><path d="M12 2l1.8 5.4L19 9l-5.2 1.6L12 16l-1.8-5.4L5 9l5.2-1.6z"/><path d="M19 3l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z"/><path d="M5 16l.6 1.8 1.8.6-1.8.6L5 21l-.6-1.8-1.8-.6 1.8-.6z"/></svg></button>
+    <button id="settings-btn" title="Search settings"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
+    <span id="queue-count" title="Evaluation jobs dispatched but not yet finished" hidden></span>
+  </div>
 </div>
 
 <div id="settings-dialog">
@@ -79,7 +78,15 @@
 <div id="captures"></div>
 
 <div id="layout">
-  <div id="board"></div>
+  <div id="board-column">
+    <div id="board"></div>
+    <div id="board-nav">
+      <button id="reset" title="Reset to the center opening"><svg class="icon" viewBox="0 0 24 24"><line x1="6" y1="6" x2="6" y2="18"/><polyline points="17 6 11 12 17 18"/></svg></button>
+      <button id="undo" title="Undo"><svg class="icon" viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg></button>
+      <button id="redo" title="Redo"><svg class="icon" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg></button>
+      <button id="jump-to-target-btn" title="Jump to wherever Depth Solve would land from here, without actually queuing a search"><svg class="icon" viewBox="0 0 24 24"><line x1="18" y1="6" x2="18" y2="18"/><polyline points="7 6 13 12 7 18"/></svg></button>
+    </div>
+  </div>
 
   <div id="table-column">
     <div id="moves-wrap">
