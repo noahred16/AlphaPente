@@ -439,17 +439,14 @@ def test_find_deepest_promising_leaf_keeps_descending_past_a_node_the_selection_
     assert leaf == _descend(moves, "L9")
 
 
-def test_find_deepest_promising_leaf_falls_back_to_an_unvisited_sibling_once_the_best_line_is_mature(db):
-    """A manually-added allowedMove the engine's own search never ranked (so
-    it has no value to compare by) would never win compute_book_best_move's
-    own ranking, so a pure best-move walk would just keep pushing the
-    engine's actual best reply deeper forever and never reach it - but an
-    unsearched sibling like this permanently blocks compute_book_solved_
-    status's own proof (any UNSOLVED child blocks combine_child_statuses
-    outright), so it has to get searched eventually. Once the best reply's
-    own line is no longer deepenable at the current selection (nothing left
-    to gain by pushing it further right now), the walk should pick up that
-    neglected sibling instead of continuing past it."""
+def test_find_deepest_promising_leaf_keeps_pushing_an_unsolved_best_move_deeper_regardless_of_maturity(db):
+    """The best-known move should always be pushed deeper as long as it's
+    still UNSOLVED - even once its own current ply has already been
+    searched to (or past) the requested target_visits/evaluator, with
+    nothing left to gain from re-running it at that same depth. Only a
+    proven loss should turn the walk aside to another candidate (see the
+    test below) - an ordinary strong, merely-already-searched move never
+    should."""
     moves = ["K10"]
     kv_store.save_entry(
         moves,
@@ -459,6 +456,9 @@ def test_find_deepest_promising_leaf_falls_back_to_an_unvisited_sibling_once_the
         used_nn=False,
         db=db,
     )
+    # L9 already searched to exactly this selection's own target_visits -
+    # can_deepen_entry on it is False, i.e. "mature" - but it's still
+    # UNSOLVED, not a proven loss.
     kv_store.save_entry(
         _descend(moves, "L9"),
         result={"solvedStatus": "UNSOLVED", "topMoves": [{"move": "M7", "status": "UNSOLVED", "avgValue": 0.5}]},
@@ -466,11 +466,82 @@ def test_find_deepest_promising_leaf_falls_back_to_an_unvisited_sibling_once_the
         used_nn=False,
         db=db,
     )
-    # L8 itself has no entry at all - never independently searched, never in any topMoves.
+    # M7 has no entry at all yet - the natural next leaf one ply further down.
+
+    leaf = kv_store.find_deepest_promising_leaf(moves, db=db, target_visits=100, use_nn=False)
+
+    assert leaf == _descend(moves, "L9", "M7")
+
+
+def test_find_deepest_promising_leaf_falls_back_to_an_unvisited_sibling_once_the_best_move_is_a_proven_loss(db):
+    """A manually-added allowedMove the engine's own search never ranked (so
+    it has no value to compare by) would never win compute_book_best_move's
+    own ranking over an UNSOLVED best move, so a pure best-move walk would
+    just keep pushing the engine's actual best reply deeper forever and
+    never reach it. But once that best reply is itself a proven loss (and,
+    since compute_book_best_move's own ranking already prefers any
+    non-loss candidate over a losing one, that only happens once every
+    *known* candidate loses), there's nothing left to gain by continuing to
+    push a losing line deeper - the walk should pick up a neglected,
+    never-independently-searched sibling instead."""
+    moves = ["K10"]
+    kv_store.save_entry(
+        moves,
+        result={
+            "solvedStatus": "UNSOLVED",
+            "topMoves": [
+                {"move": "L9", "status": "SOLVED_LOSS", "avgValue": -0.1},
+                {"move": "L8", "status": "SOLVED_LOSS", "avgValue": -0.9},  # worse, but forced in by hand too
+            ],
+        },
+        allowed_moves=["L9", "L8"],
+        target_visits=100,
+        used_nn=False,
+        db=db,
+    )
+    # L9 independently searched and fully proven SOLVED_LOSS in its own
+    # right - the less-bad of the two by avgValue, so it's still
+    # compute_book_best_move's own pick between them.
+    l9_hash = kv_store.save_entry(
+        _descend(moves, "L9"), result={"solvedStatus": "SOLVED_LOSS", "topMoves": []}, db=db
+    )
+    kv_store.propagate_book_status(l9_hash, db=db)
+    # L8 itself has no entry at all - never independently searched, only
+    # known (via K10's own one-ply read above) to lose too.
 
     leaf = kv_store.find_deepest_promising_leaf(moves, db=db, target_visits=100, use_nn=False)
 
     assert leaf == _descend(moves, "L8")
+
+
+def test_find_deepest_promising_leaf_display_translates_each_step_back_to_the_callers_own_orientation(db):
+    """["A1", "B2"] and ["A19", "B18"] are genuine board-symmetric twins
+    (see the plain symmetry tests below) - but the latter is their shared
+    canonical form (sym=0); the former needs a real, non-identity
+    translation to reach it. The walk itself always has to work in that
+    canonical frame (compute_book_best_move, book_db lookups, etc. all key
+    off it) - the point of find_deepest_promising_leaf_display specifically
+    is translating its chosen move back through the *caller's* own
+    symmetry before returning, not handing back the canonical label
+    unchanged."""
+    moves = ["A1", "B2"]
+    canonical_moves, _, sym = kv_store.canonicalize(moves)
+    assert canonical_moves == ["A19", "B18"]
+    assert sym != 0  # a real translation - the whole point of this fixture
+
+    kv_store.save_entry(
+        canonical_moves,
+        result={"solvedStatus": "UNSOLVED", "topMoves": [{"move": "C3", "status": "UNSOLVED", "avgValue": 0.5}]},
+        target_visits=100,
+        used_nn=False,
+        db=db,
+    )
+    # C3's own child has no entry at all - the natural leaf, one ply down.
+
+    leaf = kv_store.find_deepest_promising_leaf_display(moves, db=db, target_visits=100, use_nn=False)
+
+    assert leaf == [*moves, "R3"]  # C3 translated back through sym - not "C3" literally, and not re-canonicalized
+    assert leaf != [*moves, "C3"]
 
 
 # ─── can_deepen_entry: whether a selection would improve on an existing result ─

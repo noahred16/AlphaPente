@@ -194,6 +194,13 @@ class QueueResponse(BaseModel):
     jobs: list[QueuedJob]
 
 
+class DepthSearchTargetResponse(BaseModel):
+    # The real, replayable move sequence (same orientation as the request's
+    # own `moves`) that a Depth Solve dispatched right now, at `level`,
+    # would actually land on - see kv_store.find_deepest_promising_leaf_display.
+    moves: list[MoveStr]
+
+
 class EvaluateRequest(BaseModel):
     moves: list[MoveStr]
     level: SearchLevel = SearchLevel.MEDIUM

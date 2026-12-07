@@ -2,11 +2,12 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Query
 
-from api.kv_store import get_entry, get_queued_jobs
+from api.kv_store import find_deepest_promising_leaf_display, get_book_db_reader, get_entry, get_queued_jobs
 from api.schemas.book import (
     AllowedMovesRequest,
     AllowedMovesResponse,
     BookEntry,
+    DepthSearchTargetResponse,
     EvaluateRequest,
     EvaluateResponse,
     JobStatus,
@@ -404,6 +405,30 @@ def queue_depth_search(body: EvaluateRequest) -> EvaluateResponse:
         expand_limit=expand_limit,
     )
     return EvaluateResponse(job_id=task.id, jobStatus=JobStatus.QUEUED)
+
+
+@router.get("/depth-search/target", response_model=DepthSearchTargetResponse)
+def get_depth_search_target(
+    moves: list[MoveStr] = Query(default=[]), level: SearchLevel = SearchLevel.MEDIUM
+) -> DepthSearchTargetResponse:
+    """Where a Depth Solve queued right now, at `level`, would actually land
+    - the book UI's own "jump to it" button, so someone can see the target
+    before (or instead of) spending a real search on it. Read-only: unlike
+    POST /depth-search, this never dispatches a job or touches book_db -
+    see kv_store.find_deepest_promising_leaf_display.
+    """
+    try:
+        canonicalize(moves)  # validates `moves` up front, same as every other endpoint here
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+    target_moves = find_deepest_promising_leaf_display(
+        moves,
+        db=get_book_db_reader(),
+        target_visits=SEARCH_LEVEL_ITERATIONS[level],
+        use_nn=SEARCH_LEVEL_USE_NN[level],
+    )
+    return DepthSearchTargetResponse(moves=target_moves)
 
 
 @router.get("/queue", response_model=QueueResponse)

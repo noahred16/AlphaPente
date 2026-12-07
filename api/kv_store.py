@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from rocksdict import AccessType, Rdict
 
 from api.config import settings
-from api.zobrist import canonicalize
+from api.zobrist import apply_symmetry, canonicalize
 
 logger = logging.getLogger(__name__)
 
@@ -360,6 +360,24 @@ def compute_book_solved_status(entry: dict, db: Rdict) -> str:
     return combine_child_statuses(child_statuses)
 
 
+def _move_status(parent_moves: list[str], move: str, engine_moves: dict, db: Rdict) -> str:
+    """Freshest known status (SOLVED_WIN/SOLVED_LOSS/UNSOLVED) for `move`
+    played from `parent_moves`: the child's own book-level status if it's
+    resolved, else the engine's frozen one-ply read on it from
+    `engine_moves` (`entry["result"]["topMoves"]`, keyed by move) - a
+    move's book-level status beats its stale engine snapshot, same
+    preference order compute_book_best_move's own ranking uses. Shared by
+    that ranking and find_deepest_promising_leaf's own use below.
+    """
+    _, child_hash, _ = canonicalize(parent_moves + [move])
+    child = get_entry(child_hash, db=db)
+    book_status = child.get("bookSolvedStatus", "UNSOLVED") if child else "UNSOLVED"
+    if book_status != "UNSOLVED":
+        return book_status
+    engine_move = engine_moves.get(move)
+    return engine_move.get("status", "UNSOLVED") if engine_move else "UNSOLVED"
+
+
 def compute_book_best_move(entry: dict, db: Rdict) -> tuple[str | None, float | None]:
     """The best currently-allowed move for this position, and its value - the
     latter in the same perspective as result["rootAvgValue"] (whoever just
@@ -398,13 +416,7 @@ def compute_book_best_move(entry: dict, db: Rdict) -> tuple[str | None, float | 
     engine_moves = {m["move"]: m for m in result["topMoves"]}
 
     def status_for(move: str) -> str:
-        _, child_hash, _ = canonicalize(entry["moves"] + [move])
-        child = get_entry(child_hash, db=db)
-        book_status = child.get("bookSolvedStatus", "UNSOLVED") if child else "UNSOLVED"
-        if book_status != "UNSOLVED":
-            return book_status
-        engine_move = engine_moves.get(move)
-        return engine_move.get("status", "UNSOLVED") if engine_move else "UNSOLVED"
+        return _move_status(entry["moves"], move, engine_moves, db)
 
     def value_for(move: str) -> float | None:
         _, child_hash, _ = canonicalize(entry["moves"] + [move])
@@ -519,6 +531,32 @@ def _unvisited_candidate(entry: dict, db: Rdict) -> str | None:
     return None
 
 
+def _next_leaf_step(
+    canonical_moves: list[str], entry: dict, db: Rdict, target_visits: int | None, use_nn: bool
+) -> str | None:
+    """The single move find_deepest_promising_leaf's walk should step into
+    next, from a position it's already decided to walk past (a real result,
+    not itself deepenable) - the current best-known move, unless it's a
+    proven SOLVED_LOSS, in which case a neglected _unvisited_candidate
+    instead - see find_deepest_promising_leaf's own docstring for why. None
+    if compute_book_best_move found no candidates at all. Pulled out on its
+    own so find_deepest_promising_leaf_display's caller-frame walk can share
+    this exact decision rather than drift from it.
+    """
+    best_move, _ = compute_book_best_move(entry, db=db)
+    if best_move is None:
+        return None
+
+    if target_visits is not None:
+        engine_moves = {m["move"]: m for m in (entry.get("result") or {}).get("topMoves", [])}
+        if _move_status(canonical_moves, best_move, engine_moves, db) == "SOLVED_LOSS":
+            fallback_move = _unvisited_candidate(entry, db=db)
+            if fallback_move is not None:
+                return fallback_move
+
+    return best_move
+
+
 def find_deepest_promising_leaf(
     moves: list[str], db: Rdict, target_visits: int | None = None, use_nn: bool = False
 ) -> list[str]:
@@ -548,21 +586,23 @@ def find_deepest_promising_leaf(
 
     One exception to "repeatedly stepping into the current best-known
     move": only when `target_visits` is given (a real "Depth Solve" click,
-    never the frontier-only default) and the best move's own child has
-    already been searched to at least that selection's depth/evaluator
-    (can_deepen_entry on it is False) - i.e. there's nothing left to gain by
-    pushing that specific line any deeper right now - this checks the
-    current position for an _unvisited_candidate (typically a manually
-    added allowedMove the engine's own search never ranked, so it never
-    wins compute_book_best_move's own comparison) and steps into that
-    instead. Without this, such a move would sit forever: every step here
-    always prefers the best-known move over an unvisited one, so a sibling
-    that can never BE the best-known move - lacking any value to rank by -
-    would never get walked into no matter how many times this runs, even
-    though it permanently blocks its parent's own proof (see
-    _unvisited_candidate's docstring). This still gives the best-known line
-    full priority - an unvisited sibling is only ever picked up once that
-    line is already mature at the current selection, i.e. last, not first.
+    never the frontier-only default) and the best-known move is itself a
+    proven SOLVED_LOSS (see _move_status) - which, since compute_book_best_move's
+    own ranking already prefers any non-loss candidate over a losing one,
+    only happens once every candidate here loses - this checks the current
+    position for an _unvisited_candidate (typically a manually added
+    allowedMove the engine's own search never ranked, so it never wins
+    compute_book_best_move's own comparison) and steps into that instead.
+    Without this, such a move would sit forever: every step here always
+    prefers the best-known move over an unvisited one, so a sibling that
+    can never BE the best-known move - lacking any value to rank by - would
+    never get walked into no matter how many times this runs, even though
+    it permanently blocks its parent's own proof (see _unvisited_candidate's
+    docstring). This still gives the best-known line full priority: an
+    otherwise-promising (UNSOLVED) best move is always pushed deeper,
+    however many times its own current ply has already been searched - an
+    unvisited sibling is only ever picked up once that line is a proven
+    loss, i.e. last, not first.
 
     Re-canonicalizes at every step (see canonicalize()'s docstring on why a
     canonical prefix plus one more real move isn't itself guaranteed
@@ -596,23 +636,52 @@ def find_deepest_promising_leaf(
         if can_deepen_entry(entry, target_visits=target_visits, use_nn=use_nn):
             return canonical_moves
 
-        best_move, _ = compute_book_best_move(entry, db=db)
-        if best_move is None:
+        next_move = _next_leaf_step(canonical_moves, entry, db, target_visits, use_nn)
+        if next_move is None:
             return canonical_moves
 
-        if target_visits is not None:
-            _, best_child_hash, _ = canonicalize(canonical_moves + [best_move])
-            best_child = get_entry(best_child_hash, db=db)
-            best_line_is_mature = best_child is not None and best_child.get("result") is not None and (
-                not can_deepen_entry(best_child, target_visits=target_visits, use_nn=use_nn)
-            )
-            if best_line_is_mature:
-                fallback_move = _unvisited_candidate(entry, db=db)
-                if fallback_move is not None:
-                    current_moves = canonical_moves + [fallback_move]
-                    continue
+        current_moves = canonical_moves + [next_move]
 
-        current_moves = canonical_moves + [best_move]
+
+def find_deepest_promising_leaf_display(
+    moves: list[str], db: Rdict, target_visits: int | None = None, use_nn: bool = False
+) -> list[str]:
+    """Same walk as find_deepest_promising_leaf, in the caller's own
+    as-played orientation throughout, instead of the canonical one -
+    translating each chosen step back through its own symmetry (see
+    api/zobrist's apply_symmetry) before appending it, so the result is a
+    real, replayable move sequence starting from `moves` exactly as given.
+    Re-canonicalizes (and so, potentially, re-translates relative to the
+    frame actually displayed so far) at every step, for the same reason
+    find_deepest_promising_leaf itself does - see its own docstring.
+
+    For a caller that wants to actually show or jump to the resulting
+    position (the book UI's own "jump to the Depth Solve target" button) -
+    not identify a job's dispatch target in canonical form, which
+    find_deepest_promising_leaf itself already does and depth_search
+    already uses. Read-only, like that one: finds the position, doesn't
+    search or save anything at it.
+    """
+    display_moves = list(moves)
+    seen: set[str] = set()
+    while True:
+        canonical_moves, hash_hex, sym = canonicalize(display_moves)
+        if hash_hex in seen:
+            return display_moves
+        seen.add(hash_hex)
+
+        entry = get_entry(hash_hex, db=db)
+        if entry is None or entry.get("result") is None:
+            return display_moves
+
+        if can_deepen_entry(entry, target_visits=target_visits, use_nn=use_nn):
+            return display_moves
+
+        next_move = _next_leaf_step(canonical_moves, entry, db, target_visits, use_nn)
+        if next_move is None:
+            return display_moves
+
+        display_moves = display_moves + [apply_symmetry(next_move, sym, inverse=True)]
 
 
 def propagate_book_status(hash_hex: str, db: Rdict | None = None) -> None:
