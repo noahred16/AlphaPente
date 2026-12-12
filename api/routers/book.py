@@ -23,11 +23,14 @@ from api.tasks.book import (
     SEARCH_LEVEL_ITERATIONS,
     SEARCH_LEVEL_MIN_ROOT_VISITS,
     SEARCH_LEVEL_USE_NN,
+    SOLVE_LEVEL_SECONDS,
     depth_search,
     estimated_seconds_for,
     evaluate_position,
+    is_solve_level,
     parse_expand_limit,
     set_allowed_moves,
+    solve_position,
 )
 from api.zobrist import apply_symmetry, canonicalize, compute_canonical_hash
 
@@ -324,11 +327,18 @@ def get_book_entry(
         entry.get("result") is None and entry.get("jobStatus") not in ("QUEUED", "IN_PROGRESS")
     )
     if needs_evaluation:
+        # A SOLVE_* level can't be the one that first populates a brand-new
+        # position - a PNS solve never produces topMoves/candidate stats,
+        # so the table/board would have nothing to show at all while this
+        # tab sits on "Solve" - fall back to the ordinary default level for
+        # this one-time auto-queue; the SOLVE_* level still applies to
+        # every button click once a real entry exists (see queue_evaluation).
+        auto_level = SearchLevel.MEDIUM if is_solve_level(level) else level
         evaluate_position.delay(
             canonical_moves,
-            target_visits=SEARCH_LEVEL_ITERATIONS[level],
-            use_nn=SEARCH_LEVEL_USE_NN[level],
-            min_root_visits=SEARCH_LEVEL_MIN_ROOT_VISITS[level],
+            target_visits=SEARCH_LEVEL_ITERATIONS[auto_level],
+            use_nn=SEARCH_LEVEL_USE_NN[auto_level],
+            min_root_visits=SEARCH_LEVEL_MIN_ROOT_VISITS[auto_level],
             expand_limit=expand_limit,
         )
         entry = {
@@ -344,21 +354,32 @@ def get_book_entry(
 
 @router.post("", response_model=EvaluateResponse)
 def queue_evaluation(body: EvaluateRequest) -> EvaluateResponse:
-    """Queue an MCTS evaluation job for a position.
+    """Queue an evaluation job for a position - an MCTS search for an
+    ordinary level, or a PNS proof-search for a SOLVE_* one (see
+    is_solve_level/SOLVE_LEVEL_SECONDS) - the book UI's "Queue"/"Deepen"/
+    "Solve" button (same button, same endpoint; only the dispatched task and
+    the label differ, based on whichever level is currently selected).
 
-    Doesn't write to book_db itself - only the Celery worker (evaluate_position)
-    owns writes to it, since RocksDB allows only one read-write handle on a
-    given path at a time; see api/kv_store.py. canonicalize() still validates
-    the moves up front (a pure call, no book_db access - it replays them
-    through the real engine the same way compute_hash did) so illegal input
-    fails fast with a 400 instead of surfacing later as a failed task. The
-    task itself is always dispatched with the canonical form - see
-    api/kv_store.py's module docstring.
+    Doesn't write to book_db itself - only the Celery worker (evaluate_position/
+    solve_position) owns writes to it, since RocksDB allows only one
+    read-write handle on a given path at a time; see api/kv_store.py.
+    canonicalize() still validates the moves up front (a pure call, no
+    book_db access - it replays them through the real engine the same way
+    compute_hash did) so illegal input fails fast with a 400 instead of
+    surfacing later as a failed task. The task itself is always dispatched
+    with the canonical form - see api/kv_store.py's module docstring.
     """
     try:
         canonical_moves, _, _ = canonicalize(body.moves)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+
+    if is_solve_level(body.level):
+        # expandLimit doesn't apply here - a PNS solve never produces
+        # topMoves/allowedMoves, only this exact position's solvedStatus
+        # (or no change at all - see solve_position).
+        task = solve_position.delay(canonical_moves, time_budget_seconds=SOLVE_LEVEL_SECONDS[body.level])
+        return EvaluateResponse(job_id=task.id, jobStatus=JobStatus.QUEUED)
 
     try:
         expand_limit = parse_expand_limit(body.expandLimit)
@@ -387,6 +408,12 @@ def queue_depth_search(body: EvaluateRequest) -> EvaluateResponse:
     walks one level further down the same line each time - see
     depth_search's own docstring for why.
     """
+    if is_solve_level(body.level):
+        # Depth Solve's own frontier-finding walk (find_deepest_promising_leaf)
+        # is built entirely around MCTS iteration counts/the NN evaluator -
+        # there's no PNS equivalent of "deepen the current best line" here.
+        raise HTTPException(status_code=400, detail="Depth Solve doesn't support PNS solve levels")
+
     try:
         canonical_moves, _, _ = canonicalize(body.moves)
     except ValueError as e:
@@ -417,6 +444,9 @@ def get_depth_search_target(
     POST /depth-search, this never dispatches a job or touches book_db -
     see kv_store.find_deepest_promising_leaf_display.
     """
+    if is_solve_level(level):
+        raise HTTPException(status_code=400, detail="Depth Solve doesn't support PNS solve levels")
+
     try:
         canonicalize(moves)  # validates `moves` up front, same as every other endpoint here
     except ValueError as e:
@@ -442,10 +472,16 @@ def get_queue() -> QueueResponse:
     another field on GET /pente/book (which is), and why the frontend only
     fetches it for its own separate queue panel rather than on every poll.
     """
-    jobs = [
-        QueuedJob(**job, estimatedSeconds=estimated_seconds_for(job["targetVisits"], job.get("usedNN", False)))
-        for job in get_queued_jobs()
-    ]
+    def estimated_seconds(job: dict) -> int | None:
+        # A "SOLVE" job's own targetVisits IS its time budget in seconds
+        # already (see solve_position's register_queued_job call) - unlike
+        # every other job type, where it's an MCTS iteration count that
+        # still needs translating via estimated_seconds_for.
+        if job.get("jobType") == "SOLVE":
+            return job["targetVisits"]
+        return estimated_seconds_for(job["targetVisits"], job.get("usedNN", False))
+
+    jobs = [QueuedJob(**job, estimatedSeconds=estimated_seconds(job)) for job in get_queued_jobs()]
     return QueueResponse(count=len(jobs), jobs=jobs)
 
 

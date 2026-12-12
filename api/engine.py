@@ -63,3 +63,31 @@ def run_search(
         return json.loads(result.stdout)
     except json.JSONDecodeError as e:
         raise EngineError(f"{engine} produced invalid JSON: {e}") from e
+
+
+def run_solve(
+    moves: list[str],
+    time_budget_seconds: float,
+    engine: str = "solve",
+    engine_dir: Path = ENGINE_DIR,
+) -> dict:
+    """Run the PNS proof-number solver (`solve`, apps/Solve.cpp) on the
+    position reached by `moves` for up to `time_budget_seconds` of wall
+    clock, and return its parsed JSON result: pnsStatus ("PROVEN"/
+    "DISPROVEN"/"UNKNOWN"), solvedStatus (the same book_db "last mover"
+    convention result["solvedStatus"] already uses elsewhere - "UNSOLVED"
+    if the budget ran out inconclusive), attacker, nodesVisited,
+    wallTimeSec, rootPhi/rootDelta, and principalVariation (only non-empty
+    when pnsStatus is PROVEN) - see Solve.cpp's own -j handling for exactly
+    what's in it, including why PROVEN/DISPROVEN don't map onto
+    solvedStatus the way their names might suggest.
+    """
+    position = " ".join(moves)
+    cmd = [f"./{engine}", position, "-t", str(time_budget_seconds), "-j"]
+    result = subprocess.run(cmd, cwd=engine_dir, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise EngineError(f"{engine} exited {result.returncode}: {result.stderr.strip()}")
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as e:
+        raise EngineError(f"{engine} produced invalid JSON: {e}") from e

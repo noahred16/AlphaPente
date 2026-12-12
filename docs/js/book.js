@@ -77,6 +77,23 @@ const SEARCH_LEVEL_USE_NN = {
   NN_DEEP: true,
 };
 
+// Mirrors api/tasks/book.py's SOLVE_LEVEL_SECONDS - the PNS proof-search
+// levels, fundamentally different from every level above: a time-boxed
+// attempt to PROVE the position's exact result (and either mark it
+// SOLVED_WIN/SOLVED_LOSS outright or change nothing at all), not an MCTS
+// iteration count. Absent from SEARCH_LEVEL_ITERATIONS/SEARCH_LEVEL_USE_NN
+// on purpose - see isSolveLevel, which every lookup into those two must
+// check first for a level that might be one of these instead.
+const SOLVE_LEVEL_SECONDS = {
+  SOLVE_2S: 2,
+  SOLVE_10S: 10,
+  SOLVE_30S: 30,
+};
+
+function isSolveLevel(level) {
+  return Object.prototype.hasOwnProperty.call(SOLVE_LEVEL_SECONDS, level);
+}
+
 let Module, game;
 let moveHistory = [];  // move strings in play order, e.g. ["K10", "L9"]; always starts with the forced center opening
 let redoStack = [];    // move strings popped off by undo, replayed by redo
@@ -87,6 +104,14 @@ let starredGames = loadStarredGames(); // positionKey(moves) -> {moves, starredA
 let requestToken = 0;  // guards against a stale fetch response overwriting a newer one
 let pollTimer = null;
 let allowedMovesBusy = false; // guards against overlapping PUT /allowed-moves calls - see addAllowedMove/removeAllowedMove
+// Session-only (not persisted - a fresh load just re-polls from scratch),
+// keys the same as queuedMoves: queueKey(move) entries actually observed
+// with childInProgress true at some point - see loadBookEntry's queuedMoves
+// pruning for why this exists (a job that finishes without ever producing a
+// result, e.g. an inconclusive PNS solve - see is_solve_level - never
+// becomes "expanded", so that alone can't be the signal queuedMoves prunes
+// on; this lets it also prune once a job it saw start has since stopped).
+let everInProgressMoves = new Set();
 
 const boardEl = document.getElementById('board');
 const statusEl = document.getElementById('status');
@@ -105,6 +130,7 @@ const expandModeAllRadio = document.getElementById('expand-mode-all');
 const expandLimitInput = document.getElementById('expand-limit-input');
 const tacticalHintsToggle = document.getElementById('tactical-hints-toggle');
 const depthSearchBtn = document.getElementById('depth-search-btn');
+const depthSearchBtnDefaultTitle = depthSearchBtn.title; // restored by renderDepthSearchAvailability once a SOLVE_* level is deselected
 const jumpToTargetBtn = document.getElementById('jump-to-target-btn');
 const queueCountEl = document.getElementById('queue-count');
 const queueSummaryEl = document.getElementById('queue-summary');
@@ -128,7 +154,7 @@ for (const option of levelSelect.options) {
 // buttons) - persisted so it survives a reload, same pattern as queuedMoves.
 try {
   const savedLevel = localStorage.getItem(LEVEL_STORAGE_KEY);
-  if (savedLevel && SEARCH_LEVEL_ITERATIONS[savedLevel]) levelSelect.value = savedLevel;
+  if (savedLevel && (SEARCH_LEVEL_ITERATIONS[savedLevel] || isSolveLevel(savedLevel))) levelSelect.value = savedLevel;
 } catch (e) {
   // ignore - purely a convenience, not a source of truth
 }
@@ -266,7 +292,15 @@ function isSameLevel(targetVisits, usedNN) {
 // The requeue button label to offer for a position last run at
 // `targetVisits`/`usedNN`, or null if the selected level offers nothing
 // beyond what's already there.
+//
+// A SOLVE_* level always offers 'Solve', unconditionally - every caller
+// here only ever reaches this once the position/move is already confirmed
+// UNSOLVED (see renderMovesTable/renderStatus), and a PNS attempt is always
+// worth offering on an unsolved node regardless of what targetVisits/usedNN
+// (an MCTS-only idea) happen to be - unlike Deepen/Re-run, there's no
+// "already at this depth" to compare against.
 function rerunLabel(targetVisits, usedNN) {
+  if (isSolveLevel(currentLevel())) return 'Solve';
   if (isDeeper(targetVisits, usedNN)) return 'Deepen';
   if (isSameLevel(targetVisits, usedNN)) return 'Re-run';
   return null;
@@ -571,7 +605,12 @@ function renderQueue({ count, jobs }) {
   queueTableBody.innerHTML = '';
   scheduled.forEach((job, i) => {
     const row = document.createElement('tr');
-    const level = levelLabel(job.targetVisits, job.usedNN) || `${job.targetVisits}`;
+    // A "SOLVE" job's own targetVisits is a time budget in seconds, not an
+    // MCTS iteration count (see api/tasks/book.py's solve_position/
+    // register_queued_job call) - levelLabel's reverse lookup into
+    // SEARCH_LEVEL_ITERATIONS would never match it, falling through to a
+    // bare, unlabeled number (e.g. "2") instead of a real level name.
+    const level = job.jobType === 'SOLVE' ? `Solve ${job.targetVisits}s` : levelLabel(job.targetVisits, job.usedNN) || `${job.targetVisits}`;
     const starts = job.startSeconds == null ? '?' : job.startSeconds === 0 ? 'now' : formatClockTime(new Date(Date.now() + job.startSeconds * 1000));
     const ends = job.endSeconds == null ? '?' : formatClockTime(new Date(Date.now() + job.endSeconds * 1000));
     // Same query-string shape syncUrl() writes, so this is a plain link to
@@ -1085,6 +1124,21 @@ function render() {
   renderMovesTable();
   renderStatus();
   renderStarButton();
+  renderDepthSearchAvailability();
+}
+
+// Depth Solve's own frontier-finding walk (find_deepest_promising_leaf) is
+// built entirely around MCTS iteration counts/the NN evaluator - there's no
+// PNS equivalent of "deepen the current best line" (see the backend's own
+// 400 guard on both its endpoints) - so both buttons are disabled outright
+// while a SOLVE_* level is selected, rather than left to fail on click.
+function renderDepthSearchAvailability() {
+  const disabled = isSolveLevel(currentLevel());
+  depthSearchBtn.disabled = disabled;
+  jumpToTargetBtn.disabled = disabled;
+  depthSearchBtn.title = disabled
+    ? "Depth Solve doesn't support PNS solve levels - pick a different Search level first"
+    : depthSearchBtnDefaultTitle;
 }
 
 function renderBoard() {
@@ -1377,10 +1431,11 @@ function renderMovesTable() {
           }
         }
       } else {
+        const label = isSolveLevel(currentLevel()) ? 'Solve' : 'Queue';
         const btn = document.createElement('button');
         btn.className = 'queue-btn';
-        btn.textContent = 'Queue';
-        btn.addEventListener('click', () => onQueueClick(m.move, btn));
+        btn.textContent = label;
+        btn.addEventListener('click', () => onQueueClick(m.move, btn, label));
         highlightCellOnHover(btn, m.move);
         actionsCell.appendChild(btn);
         actionsCell.appendChild(document.createTextNode(' '));
@@ -1587,12 +1642,25 @@ async function loadBookEntry() {
 
     // Once a move's own entry confirms it's actually expanded, the locally-queued
     // flag has served its purpose (bridging POST -> the worker picking it up) -
-    // drop it so localStorage doesn't grow forever.
+    // drop it so localStorage doesn't grow forever. That alone isn't enough,
+    // though: a job that finishes WITHOUT ever producing a result (an
+    // inconclusive PNS solve - see is_solve_level - is the common case, not
+    // a rare failure) never becomes "expanded" at all, so a plain Queue/
+    // Solve click on a never-before-touched move would otherwise sit
+    // "queued" (and so stuck showing DB Val's "TBD" - see
+    // renderMovesTable's awaitingChildResult) until the 5-minute TTL in
+    // pruneExpiredQueueFlags eventually self-heals it. Tracking
+    // everInProgressMoves (this move was actually seen running at some
+    // point) lets this prune the instant it's seen to have stopped again,
+    // regardless of whether that run found anything.
     let pruned = false;
     for (const m of allowedTopMoves()) {
       const key = queueKey(m.move);
-      if (queuedMoves.has(key) && moveState(m) === 'expanded') {
+      if (m.childInProgress) everInProgressMoves.add(key);
+      const finishedWithoutExpanding = everInProgressMoves.has(key) && !m.childInProgress;
+      if (queuedMoves.has(key) && (moveState(m) === 'expanded' || finishedWithoutExpanding)) {
         queuedMoves.delete(key);
+        everInProgressMoves.delete(key);
         pruned = true;
       }
     }
@@ -1650,9 +1718,9 @@ function stopPolling() {
   pollTimer = null;
 }
 
-async function onQueueClick(move, btn) {
+async function onQueueClick(move, btn, label = 'Queue') {
   btn.disabled = true;
-  btn.textContent = 'Queuing…';
+  btn.textContent = label === 'Solve' ? 'Solving…' : 'Queuing…';
   try {
     await queueEvaluation([...moveHistory, move]);
     queuedMoves.set(queueKey(move), Date.now());
@@ -1661,20 +1729,22 @@ async function onQueueClick(move, btn) {
     startPolling(); // pick up the job's real jobStatus once the worker gets to it
   } catch (e) {
     btn.disabled = false;
-    btn.textContent = 'Queue';
+    btn.textContent = label;
     statusEl.textContent = `Error queuing move: ${e.message}`;
   }
 }
 
 // Shared by onDeepenClick (a table row) and onDeepenRootClick (the current
 // position) - re-running an already-evaluated position at the currently
-// selected level, deeper or the same (see rerunLabel). `key` is
+// selected level, deeper or the same (see rerunLabel), or running a PNS
+// solve attempt at it ('Solve' - see isSolveLevel). `key` is
 // deepeningMoves' bookkeeping key - queueKey(move) for a row, rootDeepenKey()
-// for the root. `label` ('Deepen' or 'Re-run') is just what the button
-// should say, both while waiting and if it needs to be restored on failure.
+// for the root. `label` ('Deepen', 'Re-run', or 'Solve') is just what the
+// button should say, both while waiting and if it needs to be restored on
+// failure.
 async function requeueEvaluation(moves, key, btn, label) {
   btn.disabled = true;
-  btn.textContent = label === 'Re-run' ? 'Re-running…' : 'Requeuing…';
+  btn.textContent = label === 'Re-run' ? 'Re-running…' : label === 'Solve' ? 'Solving…' : 'Requeuing…';
   try {
     await queueEvaluation(moves);
     deepeningMoves.set(key, Date.now());

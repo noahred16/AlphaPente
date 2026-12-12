@@ -1,6 +1,7 @@
 #ifndef PNS_HPP
 #define PNS_HPP
 
+#include "Evaluator.hpp"
 #include "PenteGame.hpp"
 #include <chrono>
 #include <cstdint>
@@ -24,6 +25,19 @@ class PNS {
         double timeBudgetSeconds = 10.0; // wall-clock budget; <= 0 means unlimited
         uint64_t maxNodes = 0;           // optional node-count cap; 0 means unlimited
         double epsilon = 0.25;           // 1+epsilon trick (section 5); 0 gives plain df-pn
+        // Optional move-ordering hint (df-pns.md section 9: "order threats and
+        // captures first"). Not owned - caller keeps it alive for the whole
+        // solve(). nullptr (default) reproduces the textbook df-pn tie-break
+        // (earliest move-list index wins); set it to break ties among
+        // equally-unproven children by whoever evaluator->evaluatePolicy(n)
+        // scores highest for the side to move at that node instead, so the
+        // search tries the heuristically-best move first rather than
+        // whatever arbitrary order PenteGame::getLegalMoves() happens to
+        // return. This only ever changes WHICH untried child mid() visits
+        // next - the phi/delta arithmetic, thresholds and terminal-value
+        // rules are untouched, so it cannot change a PROVEN/DISPROVEN
+        // verdict, only how many nodes it takes to reach one.
+        Evaluator *evaluator = nullptr;
     };
 
     enum class Status { PROVEN, DISPROVEN, UNKNOWN };

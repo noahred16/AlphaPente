@@ -5,11 +5,11 @@ import pytest
 from rocksdict import Rdict
 
 from api.engine import ENGINE_DIR
-from api.tasks.book import depth_search, evaluate_position, set_allowed_moves
+from api.tasks.book import depth_search, evaluate_position, set_allowed_moves, solve_position
 
 pytestmark = pytest.mark.skipif(
-    not (ENGINE_DIR / "pente").exists(),
-    reason="build/pente not built; see README for build steps",
+    not (ENGINE_DIR / "pente").exists() or not (ENGINE_DIR / "solve").exists(),
+    reason="build/pente or build/solve not built; see README for build steps",
 )
 
 
@@ -801,3 +801,77 @@ def test_set_allowed_moves_then_evaluate_merges_engine_moves_into_updated_set(db
     # tracked as "L9".
     reported_child_hashes = {canonicalize(moves + [m])[1] for m in reported_moves}
     assert canonicalize(moves + [engine_move])[1] in reported_child_hashes
+
+
+# --- solve_position (PNS proof-search levels - see is_solve_level) ---
+
+# Black F10/G10/H10/J10 is an unstoppable open four (both ends, E10 and K10,
+# still empty) with White's replies at A1-A4 just unrelated filler to keep
+# turn order correct - same shape as PNSTests.cpp's "PNS proves a forced
+# win when an open four is already on the board", expressed as real move
+# labels so solve_position can run it through the actual canonicalize()/
+# book_db path rather than hand-building a PenteGame. Resolves in a
+# handful of PNS nodes (PROVEN almost instantly), so a generous time budget
+# costs nothing - this never actually burns it.
+_FORCED_WIN_MOVES = ["F10", "A1", "G10", "A2", "H10", "A3", "J10", "A4"]
+
+
+def test_solve_position_persists_a_proven_result_as_solved_loss(db):
+    """PNS's PROVEN means the ATTACKER (White, to move here) forces a win -
+    bad for whoever just moved INTO this position (Black, who just played
+    A4) - so, in book_db's own "last mover" convention, this position's
+    solvedStatus must come out SOLVED_LOSS, not SOLVED_WIN (see
+    Solve.cpp's own comment on why PROVEN/DISPROVEN don't map the way
+    their names suggest)."""
+    from api.kv_store import get_entry
+    from api.zobrist import canonicalize
+
+    result = solve_position(_FORCED_WIN_MOVES, time_budget_seconds=5.0, db=db)
+
+    assert result == {"solved": True, "bookSolvedStatus": "SOLVED_LOSS"}
+
+    _, hash_hex, _ = canonicalize(_FORCED_WIN_MOVES)
+    entry = get_entry(hash_hex, db=db)
+    assert entry["jobStatus"] == "IDLE"
+    assert entry["result"]["solvedStatus"] == "SOLVED_LOSS"
+    assert entry["bookSolvedStatus"] == "SOLVED_LOSS"  # propagate_book_status picked it straight up
+
+
+def test_solve_position_leaves_the_entry_unchanged_when_inconclusive(db):
+    """A budget too small to prove anything (an ordinary, nowhere-near-
+    forced position) must change nothing at all - no result, no
+    bookSolvedStatus, just jobStatus settling back to IDLE - not FAILED
+    (this isn't an error) and not some half-finished result (there isn't
+    one to persist)."""
+    from api.kv_store import get_entry
+    from api.zobrist import canonicalize
+
+    moves = ["K10"]
+    result = solve_position(moves, time_budget_seconds=0.2, db=db)
+
+    assert result == {"solved": False}
+
+    _, hash_hex, _ = canonicalize(moves)
+    entry = get_entry(hash_hex, db=db)
+    assert entry["jobStatus"] == "IDLE"
+    assert entry["result"] is None
+    assert entry["bookSolvedStatus"] == "UNSOLVED"
+
+
+def test_solve_position_preserves_an_existing_mcts_result_while_adding_solvedstatus(db):
+    """solve_position must merge into whatever result an earlier MCTS
+    evaluate_position already found (topMoves, stats, etc.) rather than
+    replacing it outright - a later GET/table render still needs that
+    data; only solvedStatus itself should change."""
+    from api.kv_store import get_entry
+    from api.zobrist import canonicalize
+
+    mcts_result = evaluate_position(_FORCED_WIN_MOVES, target_visits=100, db=db)
+    assert mcts_result["topMoves"]  # sanity: a real MCTS result, not an empty stub
+
+    solve_position(_FORCED_WIN_MOVES, time_budget_seconds=5.0, db=db)
+
+    _, hash_hex, _ = canonicalize(_FORCED_WIN_MOVES)
+    entry = get_entry(hash_hex, db=db)
+    assert entry["result"]["solvedStatus"] == "SOLVED_LOSS"
+    assert entry["result"]["topMoves"] == mcts_result["topMoves"]  # untouched, not blown away

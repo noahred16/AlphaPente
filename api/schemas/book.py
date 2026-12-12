@@ -42,6 +42,17 @@ class SearchLevel(str, Enum):
     NN_FAST = "NN_FAST"
     NN_MEDIUM = "NN_MEDIUM"
     NN_DEEP = "NN_DEEP"
+    # PNS proof-number-search levels (see api/tasks/book.py's solve_position/
+    # SOLVE_LEVEL_SECONDS) - fundamentally different from every level above:
+    # a time-boxed attempt to PROVE this exact position's game-theoretic
+    # result, not an MCTS iteration count. These have no entries in
+    # SEARCH_LEVEL_ITERATIONS/SEARCH_LEVEL_USE_NN/SEARCH_LEVEL_MIN_ROOT_VISITS/
+    # SEARCH_LEVEL_SECONDS - every call site that indexes those by a
+    # caller-supplied level must check api/tasks/book.py's is_solve_level
+    # first, same as this one does for its own SOLVE_LEVEL_SECONDS.
+    SOLVE_2S = "SOLVE_2S"
+    SOLVE_10S = "SOLVE_10S"
+    SOLVE_30S = "SOLVE_30S"
 
 
 class SolvedStatus(str, Enum):
@@ -181,10 +192,15 @@ class QueuedJob(BaseModel):
     # *from* - the worker itself finds and searches the deepest, most-
     # promising not-yet-searched position reachable from there (see
     # api/tasks/book.py's depth_search), which isn't known until the job's
-    # own turn to search actually comes up. Lets the frontend label these
-    # differently in the queue panel instead of implying `moves` itself is
-    # what's about to be searched.
-    jobType: Literal["EVALUATE", "DEPTH_SEARCH"] = "EVALUATE"
+    # own turn to search actually comes up. "SOLVE": a PNS proof-search
+    # (api/tasks/book.py's solve_position) rather than an MCTS one -
+    # `moves` is still exactly what's being searched, like EVALUATE, but
+    # `targetVisits` below means seconds, not an iteration count (see
+    # solve_position's own register_queued_job call). Lets the frontend
+    # label these differently in the queue panel instead of implying
+    # `moves` itself is what's about to be searched, or that targetVisits
+    # means the same thing for every job type.
+    jobType: Literal["EVALUATE", "DEPTH_SEARCH", "SOLVE"] = "EVALUATE"
     # Whether this job will run with the NN evaluator - see BookEntry.usedNN.
     usedNN: bool = False
 

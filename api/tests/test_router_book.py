@@ -12,9 +12,11 @@ from api.tasks.book import (
     SEARCH_LEVEL_ITERATIONS,
     SEARCH_LEVEL_MIN_ROOT_VISITS,
     SEARCH_LEVEL_USE_NN,
+    SOLVE_LEVEL_SECONDS,
     depth_search,
     evaluate_position,
     set_allowed_moves,
+    solve_position,
 )
 from api.zobrist import canonicalize
 
@@ -112,6 +114,26 @@ def test_post_defaults_to_medium_level(monkeypatch):
                 "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.MEDIUM],
                 "expand_limit": 5,
             },
+        )
+    ]
+
+
+def test_post_queues_a_solve_job_for_a_solve_level(monkeypatch):
+    """A SOLVE_* level (see is_solve_level) must dispatch solve_position,
+    not evaluate_position - the same POST /pente/book endpoint, button, and
+    EvaluateRequest body, just a different task underneath."""
+    calls = []
+    monkeypatch.setattr(solve_position, "delay", lambda *a, **kw: calls.append((a, kw)) or _FakeAsyncResult())
+    monkeypatch.setattr(evaluate_position, "delay", lambda *a, **kw: pytest.fail("shouldn't queue an MCTS job"))
+
+    response = client.post("/pente/book", json={"moves": ["K10", "L9"], "level": "SOLVE_10S"})
+
+    assert response.status_code == 200
+    assert response.json() == {"job_id": "fake-task-id", "jobStatus": "QUEUED"}
+    assert calls == [
+        (
+            (CANONICAL_BASE,),
+            {"time_budget_seconds": SOLVE_LEVEL_SECONDS[SearchLevel.SOLVE_10S]},
         )
     ]
 
@@ -221,6 +243,24 @@ def test_post_depth_search_rejects_illegal_move():
     assert response.status_code == 400
 
 
+def test_post_depth_search_rejects_a_solve_level(monkeypatch):
+    """Depth Solve's frontier-finding walk is built entirely around MCTS
+    iteration counts - a SOLVE_* level has no equivalent there, so this
+    must 400 rather than dispatch anything or KeyError on a dict lookup
+    that has no entry for it."""
+    monkeypatch.setattr(depth_search, "delay", lambda *a, **kw: pytest.fail("shouldn't queue a job"))
+
+    response = client.post("/pente/book/depth-search", json={"moves": ["K10"], "level": "SOLVE_2S"})
+
+    assert response.status_code == 400
+
+
+def test_get_depth_search_target_rejects_a_solve_level():
+    response = client.get("/pente/book/depth-search/target", params={"moves": ["K10"], "level": "SOLVE_30S"})
+
+    assert response.status_code == 400
+
+
 def test_post_depth_search_queues_job_with_a_custom_expand_limit(monkeypatch):
     calls = []
     monkeypatch.setattr(depth_search, "delay", lambda *a, **kw: calls.append((a, kw)) or _FakeAsyncResult())
@@ -325,6 +365,31 @@ def test_get_queues_evaluation_at_the_requested_level(reader_db, monkeypatch):
                 "target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.FAST],
                 "use_nn": SEARCH_LEVEL_USE_NN[SearchLevel.FAST],
                 "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.FAST],
+                "expand_limit": 5,
+            },
+        )
+    ]
+
+
+def test_get_falls_back_to_medium_for_a_never_seen_position_at_a_solve_level(reader_db, monkeypatch):
+    """A SOLVE_* level can't be what first populates a brand-new position -
+    a PNS solve never produces topMoves/candidate stats, so GET's one-time
+    auto-queue must fall back to MEDIUM instead of dispatching a solve (or
+    KeyError-ing on a dict with no entry for the level)."""
+    calls = []
+    monkeypatch.setattr(evaluate_position, "delay", lambda *a, **kw: calls.append((a, kw)) or _FakeAsyncResult())
+    monkeypatch.setattr(solve_position, "delay", lambda *a, **kw: pytest.fail("shouldn't dispatch a solve"))
+
+    response = client.get("/pente/book", params={"moves": ["K10", "L9"], "level": "SOLVE_10S"})
+
+    assert response.status_code == 200
+    assert calls == [
+        (
+            (CANONICAL_BASE,),
+            {
+                "target_visits": SEARCH_LEVEL_ITERATIONS[SearchLevel.MEDIUM],
+                "use_nn": SEARCH_LEVEL_USE_NN[SearchLevel.MEDIUM],
+                "min_root_visits": SEARCH_LEVEL_MIN_ROOT_VISITS[SearchLevel.MEDIUM],
                 "expand_limit": 5,
             },
         )
@@ -1066,6 +1131,23 @@ def test_get_queue_reports_no_estimate_for_a_max_job(reader_db):
     response = client.get("/pente/book/queue")
 
     assert response.json()["jobs"][0]["estimatedSeconds"] is None
+
+
+def test_get_queue_reports_a_solve_jobs_own_time_budget_as_its_estimate(reader_db):
+    """A "SOLVE" job's targetVisits IS its time budget in seconds already
+    (see solve_position's own register_queued_job call) - estimatedSeconds
+    must read it straight off, not run it through estimated_seconds_for's
+    iteration-count lookup (which would find no match and report None)."""
+    from api.kv_store import register_queued_job
+
+    register_queued_job("job1", ["K10"], 10, db=reader_db, job_type="SOLVE")
+
+    response = client.get("/pente/book/queue")
+
+    assert response.status_code == 200
+    job = response.json()["jobs"][0]
+    assert job["jobType"] == "SOLVE"
+    assert job["estimatedSeconds"] == 10
 
 
 def test_get_queue_is_empty_when_nothing_is_pending(reader_db):

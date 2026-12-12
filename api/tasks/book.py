@@ -8,7 +8,7 @@ from rocksdict import Rdict
 
 from api.celery_app import celery_app
 from api.config import settings
-from api.engine import run_search
+from api.engine import run_search, run_solve
 from api.kv_store import (
     add_parent_edge,
     dedupe_symmetric_allowed_moves,
@@ -119,6 +119,26 @@ SEARCH_LEVEL_SECONDS: dict[SearchLevel, int | None] = {
     SearchLevel.NN_MEDIUM: 180,
     SearchLevel.NN_DEEP: 360,
 }
+
+
+# The PNS proof-search levels (see SearchLevel.SOLVE_2S/10S/30S) - a time
+# budget directly, not an iteration count, so these live in their own dict
+# rather than SEARCH_LEVEL_ITERATIONS/SEARCH_LEVEL_SECONDS above (which both
+# assume every level maps onto an MCTS run). Every call site that accepts a
+# caller-supplied SearchLevel and indexes one of those two dicts must check
+# is_solve_level first - see queue_evaluation's own branch in
+# api/routers/book.py.
+SOLVE_LEVEL_SECONDS: dict[SearchLevel, float] = {
+    SearchLevel.SOLVE_2S: 2.0,
+    SearchLevel.SOLVE_10S: 10.0,
+    SearchLevel.SOLVE_30S: 30.0,
+}
+
+
+def is_solve_level(level: SearchLevel) -> bool:
+    """Whether `level` is a PNS proof-search level (SOLVE_2S/10S/30S) rather
+    than an ordinary MCTS one - see SOLVE_LEVEL_SECONDS."""
+    return level in SOLVE_LEVEL_SECONDS
 
 
 def estimated_seconds_for(target_visits: int, use_nn: bool = False) -> int | None:
@@ -465,6 +485,69 @@ def evaluate_position(
                 top_n=ENGINE_TOP_N_GENEROUS,
                 topmoves_limit=expand_limit,
             )
+        finally:
+            _search_semaphore.release()
+    finally:
+        unregister_queued_job(job_id, db=db)
+
+
+@celery_app.task(name="book.solve")
+def solve_position(moves: list[str], time_budget_seconds: float, db: Rdict | None = None) -> dict:
+    """The book UI's "Solve" button (api/routers/book.py's queue_evaluation,
+    for a SOLVE_* level - see is_solve_level): run the PNS proof-number
+    solver (api/engine.py's run_solve, apps/Solve.cpp) at this exact position
+    for up to `time_budget_seconds`, and persist a result ONLY if it reaches
+    a real proof. An inconclusive attempt (run_solve's pnsStatus "UNKNOWN" -
+    the time budget ran out either way) changes nothing at all beyond
+    resetting jobStatus back to IDLE: it's a real, valid attempt that simply
+    didn't finish, not a failure, and the position is exactly as searchable
+    afterward as it was before - unlike evaluate_position, there's no
+    half-finished tree here that would need discarding.
+
+    Solve.cpp's own -j output already does the PROVEN/DISPROVEN ->
+    SOLVED_LOSS/SOLVED_WIN translation (see its own comment for why those
+    names don't map the way they sound - PNS's "DISPROVEN" doesn't mean
+    "proven to lose", only "not proven to win") - this function just reads
+    result["solvedStatus"] off it directly, in the exact same "whoever just
+    moved into this position" convention result["solvedStatus"] already
+    carries when an MCTS search produces it (see
+    kv_store.compute_book_solved_status), so a reader there can't tell which
+    kind of search proved a given position, nor does it need to.
+
+    Merges that one field into the position's existing `result` dict rather
+    than replacing it outright, preserving whatever MCTS topMoves/stats it
+    already has (if any) - compute_book_best_move still needs a "topMoves"
+    key to exist (even an empty list, for a position that's never had an
+    MCTS search at all) to avoid a KeyError.
+
+    `db` is a test-only escape hatch - see evaluate_position's own docstring.
+    """
+    db = db if db is not None else get_book_db()
+    job_id = uuid.uuid4().hex
+    # targetVisits means seconds, not an iteration count, for a "SOLVE" job -
+    # see QueuedJob.jobType's own docstring and get_queue's handling of it.
+    register_queued_job(job_id, moves, int(time_budget_seconds), db=db, job_type="SOLVE")
+    try:
+        _search_semaphore.acquire()
+        try:
+            save_entry(moves, job_status=JobStatus.IN_PROGRESS.value, db=db)
+            try:
+                solve_result = run_solve(moves, time_budget_seconds)
+            except Exception:
+                save_entry(moves, job_status=JobStatus.FAILED.value, db=db)
+                raise
+
+            if solve_result["pnsStatus"] == "UNKNOWN":
+                save_entry(moves, job_status=JobStatus.IDLE.value, db=db)
+                return {"solved": False}
+
+            solved_status = solve_result["solvedStatus"]
+            _, hash_hex, _ = canonicalize(moves)
+            existing_result = (get_entry(hash_hex, db=db) or {}).get("result") or {"topMoves": []}
+            merged_result = {**existing_result, "solvedStatus": solved_status}
+            hash_hex = save_entry(moves, job_status=JobStatus.IDLE.value, result=merged_result, db=db)
+            propagate_book_status(hash_hex, db=db)
+            return {"solved": True, "bookSolvedStatus": solved_status}
         finally:
             _search_semaphore.release()
     finally:

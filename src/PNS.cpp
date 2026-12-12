@@ -197,6 +197,32 @@ std::pair<uint32_t, uint32_t> PNS::mid(PenteGame &n, uint32_t thPhi, uint32_t th
         childKeys[i] = peekChildKey(n, moves[i]);
     }
 
+    // Move-ordering hint for the tie-break in the "best" selection below - see
+    // Config::evaluator's own comment. Indexed the same as moves/childKeys,
+    // not evaluatePolicy's own (sorted, so differently-indexed) return order;
+    // scoreByPos re-aligns it by board position since Move has no ordering
+    // of its own to sort/map by directly.
+    //
+    // Tried caching this per-key (df-pn revisits nodes by design, and this
+    // isn't free) in Node's own spare field, keyed off the same lookup(key)
+    // this function already does for its children. Measured hit rate across
+    // several real positions at 2/10/30s budgets: ~1-2%, not worth the extra
+    // Node field/save() parameter it needed - the overwhelming majority of
+    // mid() calls here are first-ever visits to a brand-new position, not
+    // repeat visits to one already scored, so there's little redundant work
+    // to actually eliminate. Recomputing every call, same as peekChildKey
+    // above it.
+    std::array<float, kMaxMoves> childScore{};
+    if (config_.evaluator) {
+        std::array<float, kMaxMoves> scoreByPos{};
+        for (const auto &[mv, score] : config_.evaluator->evaluatePolicy(n)) {
+            scoreByPos[mv.y * PenteGame::BOARD_SIZE + mv.x] = score;
+        }
+        for (size_t i = 0; i < numMoves; ++i) {
+            childScore[i] = scoreByPos[moves[i].y * PenteGame::BOARD_SIZE + moves[i].x];
+        }
+    }
+
     std::array<ChildVal, kMaxMoves> child{}; // unknown children start at (1, 1)
 
     while (true) {
@@ -220,7 +246,13 @@ std::pair<uint32_t, uint32_t> PNS::mid(PenteGame &n, uint32_t thPhi, uint32_t th
 
         size_t best = 0;
         for (size_t i = 1; i < numMoves; ++i) {
-            if (child[i].delta < child[best].delta) best = i;
+            // Equal-delta tie broken by the move-ordering hint (childScore,
+            // all 0 and so a no-op when Config::evaluator is unset) rather
+            // than by whichever one happens to come first in moves/childKeys.
+            if (child[i].delta < child[best].delta ||
+                (child[i].delta == child[best].delta && childScore[i] > childScore[best])) {
+                best = i;
+            }
         }
         uint32_t delta2 = INF;
         for (size_t i = 0; i < numMoves; ++i) {
